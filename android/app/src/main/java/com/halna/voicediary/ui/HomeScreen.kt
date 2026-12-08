@@ -777,7 +777,7 @@ private fun LiveRecorderHeroCard(
                         )
                     )
                     Text(
-                        text = "本次已保存 ${liveState.sessionSegmentsSaved} 段 · 停止时自动保留已录内容",
+                        text = "本次已保存 ${liveState.sessionSegmentsSaved} 段",
                         style = MaterialTheme.typography.labelSmall,
                         color = contentColor.copy(alpha = 0.78f),
                         maxLines = 1,
@@ -827,13 +827,13 @@ private fun LiveRecorderHeroCard(
                         }
                     )
                     val connLabel = when {
-                        !isServerConfigured -> "未配置同步令牌 · 点此填写服务器与加密密钥"
+                        !isServerConfigured -> "未配对 · 点击配置服务器"
                         health?.ok == true && health.captionerConfigured ->
-                            "已连接日记后端 · ${health.model.ifBlank { "Captioner" }} 就绪"
+                            "已连接后端 · 转写就绪"
                         health?.ok == true ->
-                            "已连接日记后端 · 待服务端配置百炼 Key（已自动加密存档）"
+                            "已连接后端 · 待配置识别 Key"
                         else ->
-                            "离线/未连接 · 录音将硬件加密存本地，联网自动补传"
+                            "离线模式 · 本地加密暂存"
                     }
                     Text(
                         text = connLabel,
