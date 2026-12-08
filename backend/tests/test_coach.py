@@ -337,8 +337,11 @@ def test_encrypted_voice_input_text_endpoint(tmp_path: Path):
 
 
 def test_life_location_places_stays_and_health_pipeline(tmp_path: Path, monkeypatch):
+    from datetime import datetime
     from voice_diary import life as life_mod
+    from voice_diary.config import SHANGHAI
 
+    today_str = datetime.now(SHANGHAI).date().isoformat()
     monkeypatch.setattr(
         life_mod,
         "fetch_weather",
@@ -354,7 +357,7 @@ def test_life_location_places_stays_and_health_pipeline(tmp_path: Path, monkeypa
             "temp_min_c": 14.0,
             "rain_probability_pct": 15,
             "advice": "昼夜温差大注意加减衣物",
-            "fetched_at": "2026-12-08T10:00:00+08:00",
+            "fetched_at": f"{today_str}T10:00:00+08:00",
         },
     )
 
@@ -384,21 +387,21 @@ def test_life_location_places_stays_and_health_pipeline(tmp_path: Path, monkeypa
 
         # 2) Upload morning Home pings + noon Work ping + Health snapshot
         for rec_at, lat, lon in [
-            ("2026-12-08T08:00:00+08:00", 31.2301, 121.4701),
-            ("2026-12-08T09:30:00+08:00", 31.2302, 121.4700),
-            ("2026-12-08T10:00:00+08:00", 31.2401, 121.5001),
+            (f"{today_str}T08:00:00+08:00", 31.2301, 121.4701),
+            (f"{today_str}T09:30:00+08:00", 31.2302, 121.4700),
+            (f"{today_str}T10:00:00+08:00", 31.2401, 121.5001),
         ]:
             tel = enc.seal(enc.wire, json.dumps({
                 "location": {"lat": lat, "lon": lon, "recorded_at": rec_at, "address": "上海市"},
                 "health": {
-                    "date": "2026-12-08",
+                    "date": today_str,
                     "steps": 6820,
                     "distance_km": 4.9,
                     "active_calories_kcal": 290,
                     "active_minutes": 42,
                     "workouts": [{"type": "户外快走", "duration_minutes": 30, "calories_kcal": 180}],
                     "heart_rate": {"latest_bpm": 74, "min_bpm": 58, "max_bpm": 118, "avg_bpm": 72, "resting_bpm": 60},
-                    "sleep": {"total_minutes": 445, "deep_minutes": 95, "light_minutes": 260, "rem_minutes": 90, "bedtime": "2026-12-07T23:40:00+08:00", "wake_time": "2026-12-08T07:05:00+08:00"},
+                    "sleep": {"total_minutes": 445, "deep_minutes": 95, "light_minutes": 260, "rem_minutes": 90, "bedtime": "2026-12-07T23:40:00+08:00", "wake_time": f"{today_str}T07:05:00+08:00"},
                     "from_health_connect": True,
                 },
             }).encode())
@@ -406,7 +409,7 @@ def test_life_location_places_stays_and_health_pipeline(tmp_path: Path, monkeypa
             assert r_tel.status_code == 200
 
         ov_resp = client.get(
-            "/api/v1/life/overview?date=2026-12-08",
+            f"/api/v1/life/overview?date={today_str}",
             headers={"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM},
         )
         assert ov_resp.status_code == 200
@@ -610,6 +613,59 @@ def test_consecutive_voice_input_texts_merge_between_audio_with_zero_llm(tmp_pat
         assert d5["id"] == d4["id"]
         assert len(d5["segments"]) == 2
         assert "绕过 WAF" in d5["transcript"]
+
+
+def test_failed_recordings_auto_requeue_every_30_minutes(tmp_path: Path):
+    from datetime import datetime, timedelta
+    from voice_diary.config import SHANGHAI
+
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    store = Store(settings.data_dir, enc)
+    with store.serve():
+        row, created = store.add(
+            b"\x00" * 64,
+            {
+                "client_id": "aud-fail-retry-1",
+                "started_at": "2026-12-08T22:00:00+08:00",
+                "ended_at": "2026-12-08T22:30:00+08:00",
+                "started_utc": "2026-12-08T14:00:00Z",
+                "local_date": "2026-12-08",
+                "duration_ms": 1800000,
+                "mime_type": "audio/mp4",
+                "status": "queued",
+                "model": "qwen-audio-3.1-captioner",
+            },
+            None,
+        )
+        assert created
+        claimed = store.claim_transcription()
+        assert claimed is not None
+        store.finish_transcription(claimed, "failed", error="DashScope captioner timed out")
+
+        # 1) Just failed (<30 min ago) -> must NOT requeue yet
+        assert store.requeue_due_failed(key_available=True, model=settings.model, interval_seconds=1800) == 0
+        assert store.find(row["id"])["status"] == "failed"
+
+        # 2) Backdate updated_at by 31 minutes -> MUST requeue!
+        old_ts = (datetime.now(SHANGHAI) - timedelta(minutes=31)).isoformat(timespec="milliseconds")
+        with store.transaction(write=True) as db:
+            db.execute("UPDATE recordings SET updated_at=? WHERE id=?", (old_ts, row["id"]))
+        assert store.requeue_due_failed(key_available=True, model=settings.model, interval_seconds=1800) == 1
+        requeued = store.find(row["id"])
+        assert requeued["status"] == "queued"
+        assert requeued["error_message"] is None
+        assert store.private_data(requeued)["auto_retry_count"] == 1
+
+        # 3) Once max_auto_retries is reached, stops auto-requeuing
+        claimed2 = store.claim_transcription()
+        store.finish_transcription(claimed2, "failed", error="DashScope captioner timed out")
+        with store.transaction(write=True) as db:
+            db.execute("UPDATE recordings SET updated_at=? WHERE id=?", (old_ts, row["id"]))
+        assert store.requeue_due_failed(
+            key_available=True, model=settings.model, interval_seconds=1800, max_auto_retries=1
+        ) == 0
+
 
 
 

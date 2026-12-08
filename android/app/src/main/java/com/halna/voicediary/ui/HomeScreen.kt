@@ -1,5 +1,6 @@
 package com.halna.voicediary.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +22,8 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
@@ -41,6 +44,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -117,6 +121,7 @@ fun HomeScreen(
     onOpenUpdater: () -> Unit = {},
     onOpenDebugLog: () -> Unit = {},
     onSelectRecording: (RecordingEntry) -> Unit,
+    onRetryRecording: (RecordingEntry) -> Unit = {},
     onTogglePlay: (RecordingEntry) -> Unit,
     onTogglePauseResume: () -> Unit = {},
     onStopPlayback: () -> Unit = {},
@@ -135,6 +140,10 @@ fun HomeScreen(
 
     // Track user overrides for day collapse/expand state (key = dayGroup.key)
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
+    val failedEntries = remember(recordings) {
+        recordings.filter { it.status == RecordingEntry.STATUS_FAILED }
+    }
+    var failedListExpanded by remember { mutableStateOf(false) }
 
     // Week view state
     var activeWeekStart by remember { mutableStateOf(startOfWeekMonday(today)) }
@@ -474,6 +483,19 @@ fun HomeScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (failedEntries.isNotEmpty()) {
+                item(key = "failed_recordings_dropdown") {
+                    FailedRecordingsDropdownCard(
+                        failedEntries = failedEntries,
+                        expanded = failedListExpanded,
+                        onToggleExpand = { failedListExpanded = !failedListExpanded },
+                        onSelectEntry = onSelectRecording,
+                        onRetryEntry = onRetryRecording,
+                        onRetryAll = { failedEntries.forEach(onRetryRecording) }
+                    )
                 }
             }
 
@@ -990,6 +1012,143 @@ private fun MetaTag(text: String) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         )
+    }
+}
+
+@Composable
+private fun FailedRecordingsDropdownCard(
+    failedEntries: List<RecordingEntry>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelectEntry: (RecordingEntry) -> Unit,
+    onRetryEntry: (RecordingEntry) -> Unit,
+    onRetryAll: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "转写失败共 ${failedEntries.size} 段",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "后台每 30 分钟自动重提 · 点击${if (expanded) "收起" else "展开"}时间段列表",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    failedEntries.forEachIndexed { idx, item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectEntry(item) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                val dateLabel = formatDateKey(item.startedAt)
+                                val timeRange = formatTimeRange(item.startedAt, item.endedAt)
+                                val dur = formatDurationMs(item.durationMs)
+                                Text(
+                                    text = "$dateLabel  $timeRange  ($dur)",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val errHint = item.errorMessage
+                                    ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                                    ?.let { ErrorTranslator.toFriendlyMessage(it) }
+                                    ?: "等待下一次自动重提"
+                                Text(
+                                    text = errHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = { onRetryEntry(item) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Text("重提", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        if (idx < failedEntries.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        FilledTonalButton(
+                            onClick = onRetryAll,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("全部立即重提 (${failedEntries.size})", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

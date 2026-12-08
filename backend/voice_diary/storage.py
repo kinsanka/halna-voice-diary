@@ -548,11 +548,14 @@ class Store:
             if row is None:
                 return None
             if row["status"] in {"failed", "pending_key"}:
+                private = self.private_data(row)
+                private["auto_retry_count"] = 0
+                sealed = self.encryption.seal_storage("recording", recording_id, json_bytes(private))
                 db.execute(
                     """
-                    UPDATE recordings SET status=?, model=?, error_message=NULL, updated_at=? WHERE id=?
+                    UPDATE recordings SET status=?, model=?, private_data=?, error_message=NULL, updated_at=? WHERE id=?
                     """,
-                    ("queued" if key_available else "pending_key", model, now(), recording_id),
+                    ("queued" if key_available else "pending_key", model, sealed, now(), recording_id),
                 )
             elif row["status"] == "completed" and not row["diary_synced"]:
                 db.execute(
@@ -560,6 +563,60 @@ class Store:
                     (now(), recording_id),
                 )
             return self.find_in(db, recording_id)
+
+    def requeue_due_failed(
+        self,
+        *,
+        key_available: bool,
+        model: str,
+        interval_seconds: int = 1800,
+        max_auto_retries: int = 12,
+        max_age_hours: int = 48,
+    ) -> int:
+        """Automatically re-queue failed audio recordings every `interval_seconds` (default 30 min)
+        up to `max_auto_retries` attempts within `max_age_hours` of creation."""
+        if not key_available:
+            return 0
+        now_dt = datetime.now(SHANGHAI)
+        stamped = now_dt.isoformat(timespec="milliseconds")
+        requeued = 0
+        with self.transaction(write=True) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM recordings
+                WHERE status='failed' AND mime_type != 'text/plain'
+                ORDER BY updated_at ASC, id ASC
+                LIMIT 20
+                """
+            ).fetchall()
+            for row in rows:
+                try:
+                    updated_dt = datetime.fromisoformat(row["updated_at"]).astimezone(SHANGHAI)
+                    created_dt = datetime.fromisoformat(row["created_at"]).astimezone(SHANGHAI)
+                except ValueError:
+                    continue
+                if (now_dt - updated_dt).total_seconds() < interval_seconds:
+                    continue
+                if (now_dt - created_dt).total_seconds() > max_age_hours * 3600:
+                    continue
+                private = self.private_data(row)
+                attempts = int(private.get("auto_retry_count") or 0)
+                err_low = str(row["error_message"] or "").lower()
+                cap = 3 if "inappropriate-content" in err_low else max_auto_retries
+                if attempts >= cap:
+                    continue
+                private["auto_retry_count"] = attempts + 1
+                sealed = self.encryption.seal_storage("recording", row["id"], json_bytes(private))
+                db.execute(
+                    """
+                    UPDATE recordings
+                    SET status='queued', model=?, private_data=?, error_message=NULL, updated_at=?
+                    WHERE id=? AND status='failed'
+                    """,
+                    (model, sealed, stamped, row["id"]),
+                )
+                requeued += 1
+        return requeued
 
     def claim_transcription(self) -> sqlite3.Row | None:
         with self.transaction(write=True) as db:

@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
                     onOpenUpdater = { showUpdater = true },
                     onOpenDebugLog = { showDebugLog = true },
                     onSelectRecording = { entry -> selectedClientId = entry.clientId },
+                    onRetryRecording = { entry -> repo.retryRecording(entry) },
                     onTogglePlay = { entry -> player.togglePlay(entry) },
                     onTogglePauseResume = { player.togglePauseResume() },
                     onStopPlayback = { player.stop() },

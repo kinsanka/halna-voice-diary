@@ -21,6 +21,7 @@ class Worker:
         self.wake = threading.Event()
         self.stop = threading.Event()
         self._last_summary_check = 0.0
+        self._last_retry_check = 0.0
         self.thread = threading.Thread(target=self.run, name="voice-diary-worker")
 
     def run(self) -> None:
@@ -28,11 +29,27 @@ class Worker:
             try:
                 if self.sync_one() or self.transcribe_one():
                     continue
+                if self.maybe_requeue_failed() > 0:
+                    continue
                 self.maybe_generate_yesterday_summary()
             except Exception as error:
                 log.error("Worker operation failed (%s)", type(error).__name__)
             self.wake.wait(2)
             self.wake.clear()
+
+    def maybe_requeue_failed(self) -> int:
+        now_mono = time.monotonic()
+        if now_mono - self._last_retry_check < 60.0:
+            return 0
+        self._last_retry_check = now_mono
+        count = self.store.requeue_due_failed(
+            key_available=bool(self.settings.captioner_key()),
+            model=self.settings.model,
+            interval_seconds=1800,
+        )
+        if count > 0:
+            log.info("Auto-requeued %d failed recording(s) for retry", count)
+        return count
 
     def generate_daily_summary(self, local_date: str, *, force: bool = False) -> dict | None:
         if not force and self.store.has_daily_summary(local_date):
