@@ -102,6 +102,7 @@ fun SettingsSheet(
     var showToken by remember { mutableStateOf(false) }
     var showKey by remember { mutableStateOf(false) }
     var showManualCreds by remember { mutableStateOf(false) }
+    var showRePair by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     var pairing by remember { mutableStateOf(false) }
     var pairStatusOk by remember { mutableStateOf<Boolean?>(null) }
@@ -190,90 +191,144 @@ fun SettingsSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // 4-digit host-generated quick pairing card
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            // 4-digit host-generated quick pairing card (collapses to compact "已配对" pill once paired)
+            val isPaired = bearerToken.isNotBlank() && encKey.isNotBlank()
+            if (isPaired && !showRePair) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "4 位配对码一键认证",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                    Text(
-                        text = "在主机终端运行 vd-pair 生成 4 位配对码（5 分钟单次有效），输入后自动填入访问令牌与加密密钥。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        OutlinedTextField(
-                            value = pairCode,
-                            onValueChange = { input ->
-                                pairCode = input.filter { it.isDigit() }.take(4)
-                            },
-                            label = { Text("4 位配对码") },
-                            placeholder = { Text("例如 4829") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val cleanedUrl = serverUrl.trim().trimEnd('/')
-                                if (cleanedUrl.isNotBlank()) prefs.serverUrl = cleanedUrl
-                                pairing = true
-                                pairStatusOk = null
-                                pairStatusMsg = ""
-                                scope.launch {
-                                    runCatching {
-                                        repository.api.claimPairingCode(cleanedUrl, pairCode)
-                                    }.onSuccess { creds ->
-                                        bearerToken = creds.token
-                                        encKey = creds.encryptionKey
-                                        transitEnc = creds.requireEncryption
-                                        prefs.bearerToken = creds.token
-                                        prefs.transportEncKey = creds.encryptionKey
-                                        prefs.transitEncryptionEnabled = creds.requireEncryption
-                                        pairCode = ""
-                                        pairStatusOk = true
-                                        pairStatusMsg = "配对成功 · 已自动保存令牌与 AES-256 密钥并开始同步"
-                                        testResult = repository.refreshHealth()
-                                        repository.triggerSync()
-                                    }.onFailure { err ->
-                                        pairStatusOk = false
-                                        pairStatusMsg = err.message ?: "配对失败，请检查地址与配对码"
-                                    }
-                                    pairing = false
-                                }
-                            },
-                            enabled = pairCode.length == 4 && !pairing
                         ) {
-                            Text(if (pairing) "配对中…" else "一键配对")
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "已配对 · AES-256 加密已就绪",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        TextButton(onClick = {
+                            showRePair = true
+                            pairStatusMsg = ""
+                            pairStatusOk = null
+                        }) {
+                            Text("重新配对")
                         }
                     }
-                    if (pairStatusMsg.isNotBlank()) {
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "4 位配对码一键认证",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (isPaired) {
+                                TextButton(onClick = { showRePair = false }) {
+                                    Text("收起")
+                                }
+                            }
+                        }
                         Text(
-                            text = pairStatusMsg,
+                            text = "在主机终端运行 vd-pair 生成 4 位配对码（5 分钟单次有效），输入后自动填入访问令牌与加密密钥。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (pairStatusOk == true) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                            fontWeight = FontWeight.Medium
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = pairCode,
+                                onValueChange = { input ->
+                                    pairCode = input.filter { it.isDigit() }.take(4)
+                                },
+                                label = { Text("4 位配对码") },
+                                placeholder = { Text("例如 4829") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    val cleanedUrl = serverUrl.trim().trimEnd('/')
+                                    if (cleanedUrl.isNotBlank()) prefs.serverUrl = cleanedUrl
+                                    pairing = true
+                                    pairStatusOk = null
+                                    pairStatusMsg = ""
+                                    scope.launch {
+                                        runCatching {
+                                            repository.api.claimPairingCode(cleanedUrl, pairCode)
+                                        }.onSuccess { creds ->
+                                            bearerToken = creds.token
+                                            encKey = creds.encryptionKey
+                                            transitEnc = creds.requireEncryption
+                                            prefs.bearerToken = creds.token
+                                            prefs.transportEncKey = creds.encryptionKey
+                                            prefs.transitEncryptionEnabled = creds.requireEncryption
+                                            pairCode = ""
+                                            pairStatusOk = true
+                                            pairStatusMsg = ""
+                                            showRePair = false
+                                            testResult = repository.refreshHealth()
+                                            repository.triggerSync()
+                                        }.onFailure { err ->
+                                            pairStatusOk = false
+                                            pairStatusMsg = err.message ?: "配对失败，请检查地址与配对码"
+                                        }
+                                        pairing = false
+                                    }
+                                },
+                                enabled = pairCode.length == 4 && !pairing
+                            ) {
+                                Text(if (pairing) "配对中…" else "一键配对")
+                            }
+                        }
+                        if (pairStatusMsg.isNotBlank()) {
+                            Text(
+                                text = pairStatusMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (pairStatusOk == true) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }
