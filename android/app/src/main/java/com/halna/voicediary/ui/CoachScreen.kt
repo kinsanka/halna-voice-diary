@@ -196,8 +196,10 @@ private fun UsageSummaryCard(
                 if (hasPermission && usage != null) {
                     val hrs = usage.totalMinutes / 60
                     val mins = usage.totalMinutes % 60
+                    val updatedHm = usage.updatedAt.takeIf { it.length >= 16 }?.substring(11, 16)
+                    val totalStr = if (hrs > 0) "共 ${hrs}小时${mins}分" else "共 ${mins} 分钟"
                     Text(
-                        text = if (hrs > 0) "共 ${hrs}小时${mins}分" else "共 ${mins} 分钟",
+                        text = if (updatedHm != null) "$totalStr · $updatedHm" else totalStr,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

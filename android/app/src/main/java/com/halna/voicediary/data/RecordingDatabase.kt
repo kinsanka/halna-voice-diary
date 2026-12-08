@@ -222,7 +222,8 @@ class RecordingDatabase(context: Context) :
             diaryPaths = RecordingEntry.stringListFromJson(
                 VaultCrypto.decryptString(c.getString(c.getColumnIndexOrThrow("enc_diary_paths")))
             ),
-            errorMessage = c.getString(c.getColumnIndexOrThrow("error_message")),
+            errorMessage = c.getString(c.getColumnIndexOrThrow("error_message"))
+                ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
             createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms"))
         )
     }

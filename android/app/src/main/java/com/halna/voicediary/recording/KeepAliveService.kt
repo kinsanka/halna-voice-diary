@@ -84,7 +84,7 @@ class KeepAliveService : Service() {
         usagePingJob = scope.launch {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             while (isActive) {
-                delay(20 * 60 * 1000L) // every 20 minutes
+                delay(10 * 60 * 1000L) // every 10 min (daytime + screen-on only; diff-throttled & passive GPS)
                 val now = LocalTime.now(ZoneId.of("Asia/Shanghai"))
                 val inQuiet = now.hour in 1..6 || (now.hour == 0 && now.minute >= 30) || (now.hour == 7 && now.minute < 30)
                 val screenOn = pm?.isInteractive == true

@@ -460,22 +460,41 @@ class RecordingRepository(context: Context) {
         }
     }
 
+    @Volatile
+    private var lastUsageUploadSig: String = ""
+
+    @Volatile
+    private var lastUsageUploadMs: Long = 0L
+
+    @Volatile
+    private var lastLifeUploadSig: String = ""
+
+    @Volatile
+    private var lastLifeUploadMs: Long = 0L
+
     fun triggerUsageSync() {
         scope.launch {
-            syncUsageSnapshotInternal()
-            syncLifeTelemetryInternal()
+            syncUsageSnapshotInternal(forceUpload = false)
+            syncLifeTelemetryInternal(forceFreshGps = false)
         }
     }
 
-    fun triggerLifeSync() {
+    fun triggerCoachRefresh() {
         scope.launch {
-            syncLifeTelemetryInternal()
+            syncUsageSnapshotInternal(forceUpload = false)
+            refreshCoachOverview()
         }
     }
 
-    private suspend fun syncLifeTelemetryInternal() {
+    fun triggerLifeSync(forceFreshGps: Boolean = false) {
+        scope.launch {
+            syncLifeTelemetryInternal(forceFreshGps = forceFreshGps)
+        }
+    }
+
+    private suspend fun syncLifeTelemetryInternal(forceFreshGps: Boolean = false) {
         val loc = runCatching {
-            com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext)
+            com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext, forceFresh = forceFreshGps)
         }.onFailure { e ->
             AppDebugLog.e("LIFE", "定位采集异常", e)
         }.getOrNull()
@@ -530,8 +549,27 @@ class RecordingRepository(context: Context) {
 
         if (!prefs.isServerConfigured()) return
         if (loc != null || health != null) {
+            // Smart diff-throttle: skip redundant network upload when coordinates (~50m) & health values
+            // haven't changed within the last 8 minutes (unless user explicitly tapped refresh).
+            val sig = buildString {
+                if (loc != null) {
+                    append("${(loc.lat * 2000).toInt()},${(loc.lon * 2000).toInt()}|")
+                }
+                if (health != null) {
+                    append("${health.steps},${health.heartRate?.latestBpm},${health.heartRate?.measuredAt},${health.sleep?.totalMinutes},${health.workouts.size}")
+                }
+            }
+            val nowMs = System.currentTimeMillis()
+            val unchangedRecently = !forceFreshGps &&
+                sig == lastLifeUploadSig &&
+                (nowMs - lastLifeUploadMs) < 8 * 60 * 1000L &&
+                cur.weather != null
+            if (unchangedRecently) return
+
             runCatching { api.uploadLifeTelemetry(loc, health) }
                 .onSuccess { remote ->
+                    lastLifeUploadSig = sig
+                    lastLifeUploadMs = nowMs
                     AppDebugLog.i("LIFE", "位置与健康已加密上传", "place=${remote.currentLocation?.placeName}, weather=${remote.weather?.condition}")
                     _lifeOverview.value = remote
                     return
@@ -579,28 +617,36 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    private suspend fun syncUsageSnapshotInternal() {
+    private suspend fun syncUsageSnapshotInternal(forceUpload: Boolean = false) {
         val localSnap = runCatching {
             com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
         }.getOrNull() ?: return
+        // Immediately reflect real-time local UsageStats in UI (0ms latency)
         _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
-        if (prefs.isServerConfigured()) {
-            runCatching { api.uploadUsageSnapshot(localSnap) }
+        if (!prefs.isServerConfigured()) return
+        val sig = "${localSnap.date}:${localSnap.totalMinutes}:${localSnap.apps.take(5).joinToString(",") { "${it.packageName}=${it.totalMinutes}/${it.recentMinutes}" }}"
+        val nowMs = System.currentTimeMillis()
+        if (!forceUpload && sig == lastUsageUploadSig && (nowMs - lastUsageUploadMs) < 5 * 60 * 1000L) {
+            return
         }
+        runCatching { api.uploadUsageSnapshot(localSnap) }
+            .onSuccess {
+                lastUsageUploadSig = sig
+                lastUsageUploadMs = nowMs
+            }
     }
 
     suspend fun refreshCoachOverview() {
         val localSnap = runCatching {
             com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
         }.getOrNull()
-        if (!prefs.isServerConfigured()) {
-            if (localSnap != null) {
-                _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
-            }
-            return
+        if (localSnap != null) {
+            _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
         }
+        if (!prefs.isServerConfigured()) return
         runCatching { api.fetchCoachOverview() }.getOrNull()?.let { ov ->
-            _coachOverview.value = if (ov.usageToday == null && localSnap != null) {
+            // Always prefer fresher local UsageStats over older server snapshot
+            _coachOverview.value = if (localSnap != null) {
                 ov.copy(usageToday = localSnap)
             } else {
                 ov

@@ -109,7 +109,8 @@ fun HomeScreen(
     onRequestHealthConnect: () -> Unit = {},
     onOpenHealthConnectSettings: () -> Unit = {},
     onRefresh: () -> Unit,
-    onRefreshLife: () -> Unit = {},
+    onRefreshCoach: () -> Unit = {},
+    onRefreshLife: (Boolean) -> Unit = {},
     onSavePlace: (String, String) -> Unit = { _, _ -> },
     onDeletePlace: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -337,7 +338,10 @@ fun HomeScreen(
                 )
                 NavigationBarItem(
                     selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
+                    onClick = {
+                        activeTab = 1
+                        onRefreshCoach()
+                    },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -364,7 +368,7 @@ fun HomeScreen(
                     selected = activeTab == 2,
                     onClick = {
                         activeTab = 2
-                        onRefreshLife()
+                        onRefreshLife(false)
                     },
                     icon = { Icon(Icons.Rounded.Explore, contentDescription = "状态") },
                     label = { Text("状态") }
@@ -397,7 +401,7 @@ fun HomeScreen(
                 onRequestActivity = onRequestActivityPermission,
                 onRequestHealthConnect = onRequestHealthConnect,
                 onOpenHealthConnectSettings = onOpenHealthConnectSettings,
-                onRefreshLife = onRefreshLife,
+                onRefreshLife = { onRefreshLife(true) },
                 onSavePlace = onSavePlace,
                 onDeletePlace = onDeletePlace,
                 modifier = Modifier.padding(innerPadding)

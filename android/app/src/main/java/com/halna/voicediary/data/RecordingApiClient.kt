@@ -722,18 +722,24 @@ class ApiClient(private val prefs: SecurePrefs) {
         }
     }
 
+    private fun JSONObject.optNullableString(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val v = optString(key, "").trim()
+        return if (v.isBlank() || v.equals("null", ignoreCase = true)) null else v
+    }
+
     private fun parseTask(o: JSONObject): CoachTask = CoachTask(
         id = o.optString("id", ""),
         title = o.optString("title", ""),
-        reason = o.optString("reason", "").ifBlank { null },
-        completionNote = o.optString("completion_note", "").ifBlank { null },
+        reason = o.optNullableString("reason"),
+        completionNote = o.optNullableString("completion_note"),
         status = o.optString("status", "todo"),
         willingness = o.optString("willingness", "neutral"),
-        dueAt = o.optString("due_at", "").ifBlank { null },
+        dueAt = o.optNullableString("due_at"),
         overdue = o.optBoolean("overdue", false),
         postponeCount = o.optInt("postpone_count", 0),
         createdAt = o.optString("created_at", ""),
-        completedAt = o.optString("completed_at", "").ifBlank { null }
+        completedAt = o.optNullableString("completed_at")
     )
 
     private fun parseFeedbackArray(arr: org.json.JSONArray?): List<CoachFeedback> {
@@ -760,8 +766,8 @@ class ApiClient(private val prefs: SecurePrefs) {
         fallbackLocalPath: String? = null,
         fallbackCreated: Long = System.currentTimeMillis()
     ): RecordingEntry {
-        val serverId = obj.optString("id", "").ifBlank { null }
-        val clientId = obj.optString("client_id", "").ifBlank { serverId ?: "srv_${System.currentTimeMillis()}" }
+        val serverId = obj.optNullableString("id")
+        val clientId = obj.optNullableString("client_id") ?: serverId ?: "srv_${System.currentTimeMillis()}"
         val speakersArr = obj.optJSONArray("speakers")
         val speakers = buildList {
             if (speakersArr != null) {
@@ -813,7 +819,7 @@ class ApiClient(private val prefs: SecurePrefs) {
             segments = segments,
             diarySynced = obj.optBoolean("diary_synced", false),
             diaryPaths = diaryPaths,
-            errorMessage = obj.optString("error_message", "").ifBlank { null },
+            errorMessage = obj.optNullableString("error_message"),
             createdAtMs = fallbackCreated
         )
     }

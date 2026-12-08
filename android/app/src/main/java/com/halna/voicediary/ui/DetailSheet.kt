@@ -309,12 +309,14 @@ fun RecordingDetailSheet(
             }
 
             // Show human-friendly error explanation (raw error codes stay exclusively in Debug Log)
-            val showErrCard = !entry.errorMessage.isNullOrBlank() ||
+            val realEntryErr = entry.errorMessage
+                ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            val showErrCard = realEntryErr != null ||
                 entry.status == RecordingEntry.STATUS_FAILED ||
                 (isCurrent && !playbackState.error.isNullOrBlank())
             if (showErrCard) {
                 val rawErr = listOfNotNull(
-                    entry.errorMessage?.takeIf { it.isNotBlank() },
+                    realEntryErr,
                     if (isCurrent) playbackState.error?.takeIf { it.isNotBlank() } else null
                 ).joinToString("\n")
                 val friendlyErr = ErrorTranslator.toFriendlyMessage(rawErr)

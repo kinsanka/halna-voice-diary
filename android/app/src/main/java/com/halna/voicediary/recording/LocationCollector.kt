@@ -56,25 +56,80 @@ object LocationCollector {
             PackageManager.PERMISSION_GRANTED
     }
 
+    private const val PASSIVE_CACHE_MAX_AGE_MS = 3 * 60 * 1000L // reuse fresh OS cached fix (0 mAh!)
+    private const val ACTIVE_FIX_COOLDOWN_MS = 3 * 60 * 1000L   // avoid firing GPS/network radio repeatedly
+    private const val GEOCODE_REUSE_METERS = 80f                // skip Geocoder network call if moved < 80m
+
+    @Volatile
+    private var lastPing: LocalLocationPing? = null
+
+    @Volatile
+    private var lastFixAtMs: Long = 0L
+
+    @Volatile
+    private var lastGeoLat: Double = Double.NaN
+
+    @Volatile
+    private var lastGeoLon: Double = Double.NaN
+
+    @Volatile
+    private var lastGeoInfo: GeoInfo = GeoInfo()
+
+    /**
+     * Power-smart location collector:
+     * 1) Unless [forceFresh] is true, reuses our recent fix within 3 min OR a fresh OS cached fix
+     *    (0 mAh GPS wakeup!) when accuracy <= 150m.
+     * 2) Prefers low-power FUSED/NETWORK providers before falling back to GPS.
+     * 3) Caches reverse-geocode result when movement < 80m (0 extra Geocoder network calls).
+     */
     @SuppressLint("MissingPermission")
-    suspend fun collectCurrentLocation(context: Context): LocalLocationPing? = withContext(Dispatchers.IO) {
+    suspend fun collectCurrentLocation(
+        context: Context,
+        forceFresh: Boolean = false
+    ): LocalLocationPing? = withContext(Dispatchers.IO) {
         if (!hasLocationPermission(context)) return@withContext null
+        val nowMs = System.currentTimeMillis()
+
+        // 0) Fast zero-power cooldown return when we just fetched a fix < 3 min ago
+        if (!forceFresh) {
+            val cached = lastPing
+            if (cached != null && nowMs - lastFixAtMs < ACTIVE_FIX_COOLDOWN_MS) {
+                return@withContext cached
+            }
+        }
+
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@withContext null
 
-        val providers = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(LocationManager.FUSED_PROVIDER)
-            }
-            add(LocationManager.NETWORK_PROVIDER)
-            add(LocationManager.GPS_PROVIDER)
-        }.filter { p -> runCatching { lm.isProviderEnabled(p) }.getOrDefault(false) }
-
+        // 1) Check OS passive/lastKnownLocation FIRST (0 radio wakeup!)
         var best: Location? = null
+        val allProviders = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
+        for (p in allProviders) {
+            val cand = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (nowMs - cand.time > 30 * 60 * 1000L) continue
+            if (best == null || cand.time > best.time) {
+                best = cand
+            }
+        }
 
-        // 1) Try a fast active fix on API 30+ (up to 5.5s)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && providers.isNotEmpty()) {
+        val passiveIsFreshEnough = !forceFresh &&
+            best != null &&
+            (nowMs - best.time) <= PASSIVE_CACHE_MAX_AGE_MS &&
+            (!best.hasAccuracy() || best.accuracy <= 150f)
+
+        // 2) Only wake active location provider when forced or OS cache is stale/missing
+        if (!passiveIsFreshEnough && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val providers = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(LocationManager.FUSED_PROVIDER)
+                }
+                add(LocationManager.NETWORK_PROVIDER)
+                if (forceFresh) {
+                    add(LocationManager.GPS_PROVIDER)
+                }
+            }.filter { p -> runCatching { lm.isProviderEnabled(p) }.getOrDefault(false) }
+
             for (provider in providers) {
-                val loc = withTimeoutOrNull(5500L) {
+                val loc = withTimeoutOrNull(4500L) {
                     suspendCancellableCoroutine<Location?> { cont ->
                         val signal = CancellationSignal()
                         cont.invokeOnCancellation { signal.cancel() }
@@ -94,32 +149,39 @@ object LocationCollector {
             }
         }
 
-        // 2) Fallback to freshest lastKnownLocation across all providers (up to 30 min old)
-        if (best == null) {
-            val nowMs = System.currentTimeMillis()
-            val allProviders = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
-            for (p in allProviders) {
-                val cand = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
-                if (nowMs - cand.time > 30 * 60 * 1000L) continue
-                if (best == null || cand.time > best.time) {
-                    best = cand
-                }
-            }
-        }
-
         val loc = best ?: return@withContext null
-        val (city, district, address, poi) = reverseGeocode(context, loc.latitude, loc.longitude)
-        LocalLocationPing(
+        val geo = resolveCachedGeocode(context, loc.latitude, loc.longitude)
+        val ping = LocalLocationPing(
             lat = loc.latitude,
             lon = loc.longitude,
             accuracyM = if (loc.hasAccuracy()) loc.accuracy else null,
-            recordedAt = ISO_FMT.format(Instant.ofEpochMilli(System.currentTimeMillis())),
-            address = address,
-            city = city,
-            district = district,
-            poi = poi,
+            recordedAt = ISO_FMT.format(Instant.ofEpochMilli(nowMs)),
+            address = geo.address,
+            city = geo.city,
+            district = geo.district,
+            poi = geo.poi,
             provider = loc.provider.orEmpty()
         )
+        lastPing = ping
+        lastFixAtMs = nowMs
+        ping
+    }
+
+    private fun resolveCachedGeocode(context: Context, lat: Double, lon: Double): GeoInfo {
+        if (!lastGeoLat.isNaN() && !lastGeoLon.isNaN() && lastGeoInfo.address.isNotBlank()) {
+            val res = FloatArray(1)
+            Location.distanceBetween(lastGeoLat, lastGeoLon, lat, lon, res)
+            if (res[0] < GEOCODE_REUSE_METERS) {
+                return lastGeoInfo
+            }
+        }
+        val fresh = reverseGeocode(context, lat, lon)
+        if (fresh.address.isNotBlank() || fresh.city.isNotBlank()) {
+            lastGeoLat = lat
+            lastGeoLon = lon
+            lastGeoInfo = fresh
+        }
+        return fresh
     }
 
     private data class GeoInfo(
