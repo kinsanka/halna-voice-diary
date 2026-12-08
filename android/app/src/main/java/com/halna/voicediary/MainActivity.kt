@@ -26,6 +26,7 @@ import com.halna.voicediary.recording.KeepAliveService
 import com.halna.voicediary.recording.LocationCollector
 import com.halna.voicediary.recording.RecordingForegroundService
 import com.halna.voicediary.recording.RecordingStateHolder
+import com.halna.voicediary.ui.DebugLogSheet
 import com.halna.voicediary.ui.HomeScreen
 import com.halna.voicediary.ui.RecordingDetailSheet
 import com.halna.voicediary.ui.SettingsSheet
@@ -108,6 +109,7 @@ class MainActivity : ComponentActivity() {
                 var selectedClientId by remember { mutableStateOf<String?>(null) }
                 var showSettings by remember { mutableStateOf(false) }
                 var showUpdater by remember { mutableStateOf(false) }
+                var showDebugLog by remember { mutableStateOf(false) }
 
                 val selectedEntry: RecordingEntry? = selectedClientId?.let { id ->
                     recordings.firstOrNull { it.clientId == id }
@@ -154,8 +156,12 @@ class MainActivity : ComponentActivity() {
                     onDeletePlace = { id -> repo.deleteSavedPlace(id) },
                     onOpenSettings = { showSettings = true },
                     onOpenUpdater = { showUpdater = true },
+                    onOpenDebugLog = { showDebugLog = true },
                     onSelectRecording = { entry -> selectedClientId = entry.clientId },
                     onTogglePlay = { entry -> player.togglePlay(entry) },
+                    onTogglePauseResume = { player.togglePauseResume() },
+                    onStopPlayback = { player.stop() },
+                    onClearPlaybackError = { player.clearError() },
                     onToggleCoachTask = { id -> repo.toggleCoachTask(id) },
                     onDeleteCoachTask = { id -> repo.deleteCoachTask(id) }
                 )
@@ -168,6 +174,10 @@ class MainActivity : ComponentActivity() {
                         onTogglePlay = { player.togglePlay(selectedEntry) },
                         onSeek = { ms -> player.seekTo(ms) },
                         onRetry = { repo.retryRecording(selectedEntry) },
+                        onOpenDebugLog = {
+                            selectedClientId = null
+                            showDebugLog = true
+                        },
                         onDelete = {
                             if (playbackState.playingClientId == selectedEntry.clientId) {
                                 player.stop()
@@ -185,6 +195,10 @@ class MainActivity : ComponentActivity() {
                             showSettings = false
                             showUpdater = true
                         },
+                        onOpenDebugLog = {
+                            showSettings = false
+                            showDebugLog = true
+                        },
                         onDismiss = { showSettings = false },
                         onScreenSecurityChanged = { enabled -> applyScreenSecurity(enabled) }
                     )
@@ -195,6 +209,12 @@ class MainActivity : ComponentActivity() {
                         initialRelease = latestRelease,
                         onReleaseChecked = { info -> latestRelease = info },
                         onDismiss = { showUpdater = false }
+                    )
+                }
+
+                if (showDebugLog) {
+                    DebugLogSheet(
+                        onDismiss = { showDebugLog = false }
                     )
                 }
             }

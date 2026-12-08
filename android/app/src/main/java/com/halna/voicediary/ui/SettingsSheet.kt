@@ -87,6 +87,7 @@ fun SettingsSheet(
     repository: RecordingRepository,
     latestRelease: ReleaseInfo? = null,
     onOpenUpdater: () -> Unit = {},
+    onOpenDebugLog: () -> Unit = {},
     onDismiss: () -> Unit,
     onScreenSecurityChanged: (Boolean) -> Unit
 ) {
@@ -181,17 +182,7 @@ fun SettingsSheet(
                 fontWeight = FontWeight.SemiBold
             )
 
-            // Server connection block
-            OutlinedTextField(
-                value = serverUrl,
-                onValueChange = { serverUrl = it },
-                label = { Text("后端服务器地址") },
-                placeholder = { Text("http://192.168.6.99:8765 或 Tailscale/HTTPS 地址") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // 4-digit host-generated quick pairing card (collapses to compact "已配对" pill once paired)
+            // Server URL + 4-digit pairing card (both collapse into one compact "已配对" bar once paired)
             val isPaired = bearerToken.isNotBlank() && encKey.isNotBlank()
             if (isPaired && !showRePair) {
                 Surface(
@@ -217,22 +208,39 @@ fun SettingsSheet(
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Text(
-                                text = "已配对 · AES-256 加密已就绪",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Column {
+                                Text(
+                                    text = "已配对 · AES-256 加密已就绪",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = serverUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1
+                                )
+                            }
                         }
                         TextButton(onClick = {
                             showRePair = true
                             pairStatusMsg = ""
                             pairStatusOk = null
                         }) {
-                            Text("重新配对")
+                            Text("修改/重配")
                         }
                     }
                 }
             } else {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("后端服务器地址") },
+                    placeholder = { Text("http://192.168.6.99:8765 或 Tailscale/HTTPS 地址") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
@@ -306,8 +314,9 @@ fun SettingsSheet(
                                             testResult = repository.refreshHealth()
                                             repository.triggerSync()
                                         }.onFailure { err ->
+                                            com.halna.voicediary.data.AppDebugLog.e("API", "配对码认证失败", err, "url=$cleanedUrl")
                                             pairStatusOk = false
-                                            pairStatusMsg = err.message ?: "配对失败，请检查地址与配对码"
+                                            pairStatusMsg = "${err.javaClass.simpleName}: ${err.message ?: "配对失败，请检查地址与配对码"}"
                                         }
                                         pairing = false
                                     }
@@ -318,16 +327,23 @@ fun SettingsSheet(
                             }
                         }
                         if (pairStatusMsg.isNotBlank()) {
-                            Text(
-                                text = pairStatusMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (pairStatusOk == true) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                },
-                                fontWeight = FontWeight.Medium
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = pairStatusMsg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (pairStatusOk == true) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (pairStatusOk == false) {
+                                    TextButton(onClick = onOpenDebugLog) {
+                                        Text("查看调试日志详情")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -799,6 +815,37 @@ fun SettingsSheet(
                     }
                     FilledTonalButton(onClick = onOpenUpdater) {
                         Text(if (latestRelease?.isUpdateAvailable == true) "去升级" else "检查更新")
+                    }
+                }
+            }
+
+            // Ephemeral debug log viewer card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "临时调试日志",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "查看录音/占麦/同步/位置健康及完整报错堆栈（一键复制）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(onClick = onOpenDebugLog) {
+                        Text("打开日志")
                     }
                 }
             }

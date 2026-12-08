@@ -19,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
@@ -41,6 +43,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -110,8 +113,12 @@ fun HomeScreen(
     onDeletePlace: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenUpdater: () -> Unit = {},
+    onOpenDebugLog: () -> Unit = {},
     onSelectRecording: (RecordingEntry) -> Unit,
     onTogglePlay: (RecordingEntry) -> Unit,
+    onTogglePauseResume: () -> Unit = {},
+    onStopPlayback: () -> Unit = {},
+    onClearPlaybackError: () -> Unit = {},
     onToggleCoachTask: (String) -> Unit,
     onDeleteCoachTask: (String) -> Unit
 ) {
@@ -209,7 +216,132 @@ fun HomeScreen(
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Playback error banner with expandable detail + debug log shortcut
+                val playErr = playbackState.error
+                if (!playErr.isNullOrBlank()) {
+                    var showErrDetail by remember(playErr) { mutableStateOf(false) }
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = playErr,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                TextButton(onClick = { showErrDetail = !showErrDetail }) {
+                                    Text(if (showErrDetail) "收起" else "详情")
+                                }
+                                IconButton(onClick = onClearPlaybackError, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            if (showErrDetail) {
+                                Text(
+                                    text = playbackState.errorDetail ?: playErr,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                                )
+                                TextButton(onClick = onOpenDebugLog) {
+                                    Text("打开调试日志")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Persistent floating audio mini-player with dedicated Pause / Resume & Stop controls
+                val playingId = playbackState.playingClientId
+                if (playingId != null) {
+                    val playingEntry = recordings.firstOrNull { it.clientId == playingId }
+                    val dur = playbackState.durationMs.coerceAtLeast(1)
+                    val pos = playbackState.positionMs.coerceIn(0, dur)
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        tonalElevation = 4.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            LinearProgressIndicator(
+                                progress = { pos.toFloat() / dur.toFloat() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.5.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (playingEntry != null) onSelectRecording(playingEntry)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                FilledTonalIconButton(
+                                    onClick = onTogglePauseResume,
+                                    enabled = !playbackState.isLoading,
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    when {
+                                        playbackState.isLoading -> CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        playbackState.isPlaying -> Icon(
+                                            imageVector = Icons.Rounded.Pause,
+                                            contentDescription = "暂停播放"
+                                        )
+                                        else -> Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "继续播放"
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = playbackState.playingTitle.ifBlank { playingEntry?.displayTitle ?: "正在播放录音" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${if (playbackState.isPlaying) "播放中" else "已暂停"} · ${formatDurationMs(pos.toLong())} / ${formatDurationMs(dur.toLong())}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                IconButton(onClick = onStopPlayback) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "停止播放")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                 NavigationBarItem(
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
@@ -250,6 +382,7 @@ fun HomeScreen(
                     icon = { Icon(Icons.Rounded.Explore, contentDescription = "状态") },
                     label = { Text("状态") }
                 )
+                }
             }
         }
     ) { innerPadding ->

@@ -1,6 +1,7 @@
 package com.halna.voicediary.recording
 
 import android.media.MediaPlayer
+import com.halna.voicediary.data.AppDebugLog
 import com.halna.voicediary.data.RecordingEntry
 import com.halna.voicediary.data.RecordingRepository
 import com.halna.voicediary.security.VaultCrypto
@@ -19,11 +20,13 @@ import java.io.File
 
 data class PlaybackUiState(
     val playingClientId: String? = null,
+    val playingTitle: String = "",
     val isPlaying: Boolean = false,
     val isLoading: Boolean = false,
     val positionMs: Int = 0,
     val durationMs: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+    val errorDetail: String? = null
 )
 
 class AudioPlayerController(private val repository: RecordingRepository) {
@@ -35,6 +38,49 @@ class AudioPlayerController(private val repository: RecordingRepository) {
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    fun togglePauseResume() {
+        val cur = _state.value
+        val mp = mediaPlayer ?: return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                tickerJob?.cancel()
+                AppDebugLog.i("PLAY", "已暂停播放：${cur.playingTitle}")
+                _state.value = cur.copy(
+                    isPlaying = false,
+                    positionMs = mp.currentPosition.coerceIn(0, cur.durationMs.coerceAtLeast(1))
+                )
+            } else {
+                val dur = mp.duration.coerceAtLeast(1)
+                if (cur.positionMs >= dur - 150 || mp.currentPosition >= dur - 150) {
+                    mp.seekTo(0)
+                }
+                mp.start()
+                AppDebugLog.i("PLAY", "继续播放：${cur.playingTitle}")
+                _state.value = cur.copy(
+                    isPlaying = true,
+                    positionMs = mp.currentPosition.coerceIn(0, dur),
+                    durationMs = dur
+                )
+                startTicker()
+            }
+        }.onFailure { e ->
+            AppDebugLog.e("PLAY", "暂停/恢复播放异常", e)
+            stop()
+            _state.value = PlaybackUiState(
+                error = "播放器状态异常，请重新点击播放",
+                errorDetail = "${e.javaClass.simpleName}: ${e.message ?: "unknown"}"
+            )
+        }
+    }
+
+    fun clearError() {
+        val cur = _state.value
+        if (cur.error != null || cur.errorDetail != null) {
+            _state.value = cur.copy(error = null, errorDetail = null)
+        }
+    }
 
     fun togglePlay(entry: RecordingEntry) {
         val cur = _state.value
@@ -74,7 +120,9 @@ class AudioPlayerController(private val repository: RecordingRepository) {
 
     private fun startFreshPlayback(entry: RecordingEntry, initialSeekMs: Int) {
         stop()
-        _state.value = PlaybackUiState(playingClientId = entry.clientId, isLoading = true)
+        val title = entry.displayTitle
+        AppDebugLog.i("PLAY", "开始加载音频：$title", "clientId=${entry.clientId}, serverId=${entry.serverId}, size=${entry.fileSizeBytes}")
+        _state.value = PlaybackUiState(playingClientId = entry.clientId, playingTitle = title, isLoading = true)
         loadJob = scope.launch {
             try {
                 val tempFile = repository.preparePlayableTempFile(entry)
@@ -96,9 +144,13 @@ class AudioPlayerController(private val repository: RecordingRepository) {
                         durationMs = finalDur
                     )
                 }
-                mp.setOnErrorListener { _, _, _ ->
+                mp.setOnErrorListener { _, what, extra ->
+                    AppDebugLog.e("PLAY", "MediaPlayer 底层报错", detail = "what=$what, extra=$extra, clientId=${entry.clientId}")
                     stop()
-                    _state.value = PlaybackUiState(error = "播放出错，请重试")
+                    _state.value = PlaybackUiState(
+                        error = "播放出错 (what=$what, extra=$extra)",
+                        errorDetail = "MediaPlayer onError: what=$what, extra=$extra\nclientId=${entry.clientId}\nserverId=${entry.serverId}"
+                    )
                     true
                 }
                 if (safeSeek > 0) {
@@ -107,8 +159,10 @@ class AudioPlayerController(private val repository: RecordingRepository) {
                 mp.start()
                 activeTempFile = tempFile
                 mediaPlayer = mp
+                AppDebugLog.i("PLAY", "正在播放：$title (${dur / 1000}s)")
                 _state.value = PlaybackUiState(
                     playingClientId = entry.clientId,
+                    playingTitle = title,
                     isPlaying = true,
                     isLoading = false,
                     positionMs = safeSeek,
@@ -116,8 +170,12 @@ class AudioPlayerController(private val repository: RecordingRepository) {
                 )
                 startTicker()
             } catch (e: Exception) {
+                AppDebugLog.e("PLAY", "音频加载/播放失败：$title", e, "clientId=${entry.clientId}, serverId=${entry.serverId}")
                 stop()
-                _state.value = PlaybackUiState(error = e.message ?: "播放失败")
+                _state.value = PlaybackUiState(
+                    error = e.message ?: "播放失败",
+                    errorDetail = "${e.javaClass.simpleName}: ${e.message ?: "unknown"}\nclientId=${entry.clientId}\nserverId=${entry.serverId}"
+                )
             }
         }
     }

@@ -76,6 +76,11 @@ class RecordingRepository(context: Context) {
     suspend fun refreshHealth(): HealthStatus {
         val status = api.checkHealth()
         _health.value = status
+        if (status.ok) {
+            AppDebugLog.i("SYNC", "健康检查通过 · 模型 ${status.model}", "server=${prefs.serverUrl}, captioner=${status.captionerConfigured}, vault=${status.obsidianVaultExists}")
+        } else {
+            AppDebugLog.w("SYNC", "健康检查失败：${status.message}", "server=${prefs.serverUrl}")
+        }
         return status
     }
 
@@ -298,11 +303,13 @@ class RecordingRepository(context: Context) {
             )
             db.upsert(remote.copy(localEncPath = null, createdAtMs = item.createdAtMs))
             reloadFromDb()
+            AppDebugLog.i("DICTATION", "语音输入文字已同步 (${derivedApp.ifBlank { "输入法" }})", "len=${item.transcript.length}, serverId=${remote.serverId}")
         } catch (e: Exception) {
+            AppDebugLog.e("DICTATION", "语音输入文字上传失败", e, "clientId=$clientId")
             db.upsert(
                 item.copy(
                     status = RecordingEntry.STATUS_FAILED,
-                    errorMessage = e.message ?: "上传失败，稍后自动重试"
+                    errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "上传失败，稍后自动重试"}"
                 )
             )
             reloadFromDb()
@@ -385,10 +392,20 @@ class RecordingRepository(context: Context) {
     private suspend fun syncLifeTelemetryInternal() {
         val loc = runCatching {
             com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext)
+        }.onFailure { e ->
+            AppDebugLog.e("LIFE", "定位采集异常", e)
         }.getOrNull()
         val health = runCatching {
             com.halna.voicediary.recording.HealthDataCollector.collectToday(appContext)
+        }.onFailure { e ->
+            AppDebugLog.e("LIFE", "健康数据采集异常", e)
         }.getOrNull()
+        if (loc != null || health != null) {
+            AppDebugLog.i(
+                "LIFE",
+                "采集状态：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m"
+            )
+        }
 
         // Immediately reflect local location/health even before server responds
         val cur = _lifeOverview.value
@@ -429,14 +446,19 @@ class RecordingRepository(context: Context) {
 
         if (!prefs.isServerConfigured()) return
         if (loc != null || health != null) {
-            runCatching { api.uploadLifeTelemetry(loc, health) }.getOrNull()?.let { remote ->
-                _lifeOverview.value = remote
-                return
-            }
+            runCatching { api.uploadLifeTelemetry(loc, health) }
+                .onSuccess { remote ->
+                    AppDebugLog.i("LIFE", "位置与健康已加密上传", "place=${remote.currentLocation?.placeName}, weather=${remote.weather?.condition}")
+                    _lifeOverview.value = remote
+                    return
+                }
+                .onFailure { e ->
+                    AppDebugLog.e("LIFE", "位置与健康上传失败", e)
+                }
         }
-        runCatching { api.fetchLifeOverview() }.getOrNull()?.let { remote ->
-            _lifeOverview.value = remote
-        }
+        runCatching { api.fetchLifeOverview() }
+            .onSuccess { remote -> _lifeOverview.value = remote }
+            .onFailure { e -> AppDebugLog.e("LIFE", "拉取位置与健康总览失败", e) }
     }
 
     fun saveCurrentPlace(category: String, name: String) {
@@ -544,10 +566,11 @@ class RecordingRepository(context: Context) {
                 pollUntilSettled(merged.clientId, merged.serverId)
             }
         } catch (e: Exception) {
+            AppDebugLog.e("SYNC", "录音上传失败：${current.clientId}", e, "size=${current.fileSizeBytes}, url=${prefs.serverUrl}")
             db.upsert(
                 current.copy(
                     status = RecordingEntry.STATUS_LOCAL_PENDING,
-                    errorMessage = e.message ?: "上传失败，将在有网时自动重试"
+                    errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "上传失败，将在有网时自动重试"}"
                 )
             )
             reloadFromDb()
@@ -589,8 +612,13 @@ class RecordingRepository(context: Context) {
 
     fun retryRecording(entry: RecordingEntry) {
         scope.launch {
+            AppDebugLog.i("SYNC", "手动重试记录：${entry.clientId}", "serverId=${entry.serverId}, status=${entry.status}")
             if (entry.serverId == null) {
-                uploadSingle(entry.clientId)
+                if (entry.localEncPath.isNullOrBlank() && entry.transcript.isNotBlank()) {
+                    uploadDictationSingle(entry.clientId)
+                } else {
+                    uploadSingle(entry.clientId)
+                }
             } else if (prefs.isServerConfigured()) {
                 runCatching {
                     val updated = api.retryRecording(entry.serverId)
@@ -598,7 +626,8 @@ class RecordingRepository(context: Context) {
                     reloadFromDb()
                     pollUntilSettled(entry.clientId, entry.serverId)
                 }.onFailure { err ->
-                    db.upsert(entry.copy(errorMessage = err.message ?: "重试失败"))
+                    AppDebugLog.e("SYNC", "服务端重试失败：${entry.serverId}", err)
+                    db.upsert(entry.copy(errorMessage = "${err.javaClass.simpleName}: ${err.message ?: "重试失败"}"))
                     reloadFromDb()
                 }
             }

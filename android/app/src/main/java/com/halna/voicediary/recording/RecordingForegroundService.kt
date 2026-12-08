@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.halna.voicediary.MainActivity
 import com.halna.voicediary.R
 import com.halna.voicediary.VoiceDiaryApp
+import com.halna.voicediary.data.AppDebugLog
 import com.halna.voicediary.security.SecurePrefs
 import kotlinx.coroutines.Job
 import java.io.BufferedOutputStream
@@ -108,6 +109,7 @@ class RecordingForegroundService : Service() {
                 val endedMs = intent.getLongExtra(EXTRA_ENDED_MS, System.currentTimeMillis())
                 if (text.length >= 2) {
                     val appLabel = resolveAppLabel(sourcePkg)
+                    AppDebugLog.i("DICTATION", "收到无障碍补录文字 (${appLabel.ifBlank { sourcePkg }})", "chars=${text.length}")
                     repo.enqueueDictationText(
                         text = text,
                         sourceApp = appLabel,
@@ -197,6 +199,7 @@ class RecordingForegroundService : Service() {
             acquireRecordingWakeLock()
             ar.startRecording()
             broadcastMicState(recording = true, silenced = false)
+            AppDebugLog.i("REC", "开始加密录音 (sessionId=${ar.audioSessionId}, noiseMode=$noiseMode)")
 
             val startHint = when (noiseMode) {
                 SecurePrefs.NOISE_MODE_STRONG -> "强降噪 · 无缝加密录音中"
@@ -218,6 +221,7 @@ class RecordingForegroundService : Service() {
                 start()
             }
         } catch (e: Exception) {
+            AppDebugLog.e("REC", "启动录音失败", e)
             isRecordingActive.set(false)
             stopAudioRecordHardware()
             RecordingStateHolder.resetStopped("无法启动录音：${e.message ?: "请检查麦克风权限"}")
@@ -327,6 +331,10 @@ class RecordingForegroundService : Service() {
                     val prev = isMicSilenced
                     if (silencedNow != prev) {
                         isMicSilenced = silencedNow
+                        AppDebugLog.i(
+                            "REC",
+                            if (silencedNow) "麦克风被其他应用占麦静音 (isClientSilenced=true)" else "麦克风已恢复收音 (isClientSilenced=false)"
+                        )
                         if (!silencedNow) {
                             lastMicResumedAtMs = System.currentTimeMillis()
                         }
@@ -501,8 +509,10 @@ class RecordingForegroundService : Service() {
                 fresh.startRecording()
                 consecutiveReadErrors = 0
                 zeroResumeMs = 0L
+                AppDebugLog.w("REC", "检测到占麦后音频流异常，已自动重建 AudioRecord (sessionId=${fresh.audioSessionId})")
                 true
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppDebugLog.e("REC", "自动重建 AudioRecord 失败", e)
                 false
             }
         }
