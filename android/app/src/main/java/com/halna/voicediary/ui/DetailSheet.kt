@@ -109,6 +109,9 @@ fun RecordingDetailSheet(
                 StatusPill(entry)
             }
 
+            // 4-step pipeline progress strip: 本地加密(灰) -> 加密上传(黄) -> 转写(绿) -> 已入日记(白)
+            StatusPipelineStrip(entry)
+
             val hasAudio = entry.fileSizeBytes > 0L || !entry.localEncPath.isNullOrBlank()
             if (hasAudio) {
             // Player card

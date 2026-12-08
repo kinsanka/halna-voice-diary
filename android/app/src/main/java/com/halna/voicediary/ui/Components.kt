@@ -1,21 +1,20 @@
 package com.halna.voicediary.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,10 +27,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.halna.voicediary.data.RecordingEntry
 import com.halna.voicediary.recording.RecordingStateHolder
@@ -118,70 +119,192 @@ fun LiveWaveformBars(
     }
 }
 
-@Composable
-fun StatusPill(entry: RecordingEntry) {
-    val (label, icon, container, content) = when {
-        entry.diarySynced && entry.status == RecordingEntry.STATUS_COMPLETED -> Quad(
-            "已入日记",
-            Icons.Rounded.CheckCircle,
-            MaterialTheme.colorScheme.tertiaryContainer,
-            MaterialTheme.colorScheme.onTertiaryContainer
+private val StageGray = Color(0xFF9CA3AF)
+private val StageYellow = Color(0xFFFACC15)
+private val StageGreen = Color(0xFF22C55E)
+private val StageWhite = Color(0xFFFFFFFF)
+private val StageRed = Color(0xFFF87171)
+private val StageDotOff = Color(0x36FFFFFF)
+private val StagePillBg = Color(0xFF1B213B)
+private val StagePillBorder = Color(0x28FFFFFF)
+
+private data class PipelineVisual(
+    val dot1: Color,
+    val dot2: Color,
+    val dot3: Color,
+    val label: String,
+    val labelColor: Color,
+    val reachedStep: Int, // 1..4
+    val isFailed: Boolean = false
+)
+
+private fun resolvePipelineVisual(entry: RecordingEntry): PipelineVisual {
+    return when {
+        entry.diarySynced && entry.status == RecordingEntry.STATUS_COMPLETED -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageYellow,
+            dot3 = StageGreen,
+            label = "已入日记",
+            labelColor = StageWhite,
+            reachedStep = 4
         )
-        entry.status == RecordingEntry.STATUS_COMPLETED -> Quad(
-            "已转写",
-            Icons.Rounded.CheckCircle,
-            MaterialTheme.colorScheme.secondaryContainer,
-            MaterialTheme.colorScheme.onSecondaryContainer
+        entry.status == RecordingEntry.STATUS_COMPLETED -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageYellow,
+            dot3 = StageGreen,
+            label = "已转写",
+            labelColor = StageGreen,
+            reachedStep = 3
         )
-        entry.status == RecordingEntry.STATUS_UPLOADING -> Quad(
-            "加密上传",
-            Icons.Rounded.CloudUpload,
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer
+        entry.status == RecordingEntry.STATUS_QUEUED || entry.status == RecordingEntry.STATUS_TRANSCRIBING -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageYellow,
+            dot3 = StageGreen,
+            label = "转写中",
+            labelColor = StageGreen,
+            reachedStep = 3
         )
-        entry.status == RecordingEntry.STATUS_QUEUED || entry.status == RecordingEntry.STATUS_TRANSCRIBING -> Quad(
-            "转写中",
-            Icons.Rounded.HourglassTop,
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer
+        entry.status == RecordingEntry.STATUS_PENDING_KEY -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageYellow,
+            dot3 = StageDotOff,
+            label = "待配Key",
+            labelColor = StageYellow,
+            reachedStep = 2
         )
-        entry.status == RecordingEntry.STATUS_PENDING_KEY -> Quad(
-            "待配Key",
-            Icons.Rounded.Key,
-            MaterialTheme.colorScheme.surfaceContainerHighest,
-            MaterialTheme.colorScheme.onSurfaceVariant
+        entry.status == RecordingEntry.STATUS_UPLOADING -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageYellow,
+            dot3 = StageDotOff,
+            label = "加密上传",
+            labelColor = StageYellow,
+            reachedStep = 2
         )
-        entry.status == RecordingEntry.STATUS_FAILED -> Quad(
-            "失败",
-            Icons.Rounded.ErrorOutline,
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.onErrorContainer
-        )
-        else -> Quad(
-            "本地加密",
-            Icons.Rounded.Lock,
-            MaterialTheme.colorScheme.surfaceContainerHighest,
-            MaterialTheme.colorScheme.onSurfaceVariant
+        entry.status == RecordingEntry.STATUS_FAILED -> {
+            val uploaded = entry.serverId != null
+            PipelineVisual(
+                dot1 = StageGray,
+                dot2 = if (uploaded) StageYellow else StageRed,
+                dot3 = if (uploaded) StageRed else StageDotOff,
+                label = "失败",
+                labelColor = StageRed,
+                reachedStep = if (uploaded) 3 else 2,
+                isFailed = true
+            )
+        }
+        else -> PipelineVisual(
+            dot1 = StageGray,
+            dot2 = StageDotOff,
+            dot3 = StageDotOff,
+            label = "本地加密",
+            labelColor = StageGray,
+            reachedStep = 1
         )
     }
+}
 
+/**
+ * Compact 3-dot + status badge progressing left-to-right:
+ *   Gray (本地加密) -> Yellow (加密上传) -> Green (转写中) -> White (已入日记)
+ */
+@Composable
+fun StatusPill(entry: RecordingEntry) {
+    val vis = resolvePipelineVisual(entry)
     Surface(
-        color = container,
-        contentColor = content,
-        shape = RoundedCornerShape(100)
+        color = StagePillBg,
+        contentColor = vis.labelColor,
+        shape = RoundedCornerShape(100),
+        border = BorderStroke(0.75.dp, StagePillBorder)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(14.dp))
-            Text(text = label, style = MaterialTheme.typography.labelSmall)
+            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot1))
+            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot2))
+            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot3))
+            Spacer(modifier = Modifier.width(2.dp))
+            Text(
+                text = vis.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = vis.labelColor,
+                fontWeight = if (vis.reachedStep >= 4) FontWeight.SemiBold else FontWeight.Medium
+            )
         }
     }
 }
 
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+/**
+ * Full 4-step pipeline indicator for the recording detail sheet showing every stage
+ * from left to right: 本地加密(灰) -> 加密上传(黄) -> 转写(绿) -> 已入日记(白).
+ */
+@Composable
+fun StatusPipelineStrip(entry: RecordingEntry) {
+    val vis = resolvePipelineVisual(entry)
+    val steps = listOf(
+        Triple("本地加密", StageGray, 1),
+        Triple("加密上传", StageYellow, 2),
+        Triple(if (entry.fileSizeBytes == 0L && entry.localEncPath.isNullOrBlank()) "原文入库" else "语音转写", StageGreen, 3),
+        Triple("已入日记", StageWhite, 4)
+    )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = StagePillBg,
+        border = BorderStroke(0.75.dp, StagePillBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            steps.forEachIndexed { idx, (name, color, stepNum) ->
+                val isFailedHere = vis.isFailed && vis.reachedStep == stepNum
+                val reached = vis.reachedStep >= stepNum
+                val dotColor = when {
+                    isFailedHere -> StageRed
+                    reached -> color
+                    else -> StageDotOff
+                }
+                val textColor = when {
+                    isFailedHere -> StageRed
+                    reached -> color
+                    else -> Color(0x66FFFFFF)
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (reached) 8.dp else 7.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Text(
+                        text = if (isFailedHere) "失败" else name,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = textColor,
+                        fontWeight = if (vis.reachedStep == stepNum) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+                if (idx < steps.lastIndex) {
+                    val lineReached = vis.reachedStep > stepNum && !vis.isFailed
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp)
+                            .height(1.5.dp)
+                            .background(if (lineReached) steps[idx + 1].second.copy(alpha = 0.55f) else Color(0x22FFFFFF))
+                    )
+                }
+            }
+        }
+    }
+}
 
 fun formatTimer(totalSec: Int): String {
     val safe = totalSec.coerceAtLeast(0)
