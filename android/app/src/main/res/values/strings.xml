@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">声记</string>
+    <string name="accessibility_service_label">声记 · 音量键录音与语音输入补录</string>
+    <string name="accessibility_service_description">用于响应「同时按音量+和音量-」快捷键开关录音，并在录音期间麦克风被语音输入法占用时自动补录你语音输入上屏的文字（严格排除密码框，平时手动打字不读取）。</string>
+</resources>

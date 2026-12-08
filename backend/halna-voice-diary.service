@@ -1,0 +1,18 @@
+[Unit]
+Description=Halna Voice Diary API and transcription worker
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.t3/projects/halna-voice-diary/backend
+ExecStart=%h/.t3/projects/halna-voice-diary/backend/.venv/bin/python -m voice_diary
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+LimitCORE=0
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=200
+
+[Install]
+WantedBy=default.target

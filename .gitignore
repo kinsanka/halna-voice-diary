@@ -1,0 +1,32 @@
+# Secrets, credentials & local runtime data (NEVER commit)
+*.env
+.env*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+*.db
+backend/data/
+backend/.venv/
+backend/.pytest_cache/
+**/__pycache__/
+*.pyc
+
+# Android build & local SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*.swp
+*.bak*

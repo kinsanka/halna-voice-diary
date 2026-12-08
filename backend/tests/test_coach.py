@@ -1,0 +1,468 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from voice_diary.api import create_app
+from voice_diary.captioner import parse_captioner_31_payload, parse_completion
+from voice_diary.config import Settings
+from voice_diary.crypto import ALGORITHM, Encryption
+from voice_diary.diary import Diary
+from voice_diary.storage import Store
+
+
+def make_settings(tmp_path: Path) -> Settings:
+    vault = tmp_path / "vault"
+    (vault / "模板").mkdir(parents=True)
+    (vault / "模板" / "日记模板.md").write_text("# {{date:YYYY-MM-DD dddd}}\n\n", encoding="utf-8")
+    return Settings(
+        token="a" * 64,
+        key=b"\x11" * 32,
+        data_dir=tmp_path / "data",
+        vault=vault,
+        env_file=tmp_path / "empty.env",
+        hermes_env=tmp_path / "hermes.env",
+        require_encryption=True,
+    )
+
+
+def test_parse_completion_extracts_todos_completed_and_signals():
+    payload = {
+        "choices": [{
+            "message": {
+                "content": json.dumps({
+                    "transcript": "本来今晚八点要写周报的，但好烦不想写，先刷会手机吧；对了刚把水电费交了。",
+                    "summary": "不想写周报想拖延，已交水电费",
+                    "mood": "烦躁",
+                    "scene": "家里",
+                    "speakers": ["我"],
+                    "segments": [{"start_sec": 0.0, "end_sec": 6.5, "speaker": "我", "text": "好烦不想写周报"}],
+                    "todos": [{
+                        "title": "写周报",
+                        "due_at": "2026-12-07T20:00:00+08:00",
+                        "willingness": "avoiding",
+                        "reason": "觉得烦想先刷手机",
+                        "action": "postpone",
+                    }],
+                    "completed": [{"title": "交水电费", "note": "刚处理完"}],
+                    "signals": [{
+                        "kind": "procrastination",
+                        "severity": "high",
+                        "summary": "明知八点截止仍用刷手机逃避写周报",
+                    }],
+                }, ensure_ascii=False)
+            }
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 80},
+    }
+    parsed = parse_completion(payload)
+    assert len(parsed["todos"]) == 1
+    assert parsed["todos"][0]["willingness"] == "avoiding"
+    assert len(parsed["completed"]) == 1
+    assert parsed["completed"][0]["title"] == "交水电费"
+    assert len(parsed["signals"]) == 1
+    assert parsed["signals"][0]["severity"] == "high"
+
+
+def test_store_voice_extraction_matching_feedback_and_encrypted_api(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    store = Store(settings.data_dir, enc)
+    with store.serve():
+        # 1) Voice adds a reluctant todo + signal
+        counts = store.apply_voice_extractions("rec_1", {
+            "transcript": "今晚八点要改简历，但是真的不想动",
+            "todos": [{
+                "title": "改简历",
+                "due_at": "2026-12-07T20:00:00+08:00",
+                "willingness": "avoiding",
+                "reason": "不想动",
+                "action": "add",
+            }],
+            "completed": [],
+            "signals": [{"kind": "procrastination", "severity": "medium", "summary": "逃避改简历"}],
+        })
+        assert counts["added"] == 1
+        assert counts["signals"] == 1
+
+        # 2) Haruna records strict feedback and marks signal handled
+        sigs = store.list_unhandled_signals()
+        assert len(sigs) == 1
+        ov = store.coach_overview()
+        tid = ov["todos"][0]["id"]
+        fb = store.record_coach_feedback(
+            mood="annoyed",
+            trigger_kind="overdue",
+            title="别再找借口了",
+            message="说好八点改简历的，现在还拖着？立刻打开文档先改第一段。",
+            related_task_ids=[tid],
+            handled_signal_ids=[sigs[0]["id"]],
+        )
+        assert fb["mood"] == "annoyed"
+        assert store.list_unhandled_signals() == []
+
+        # 3) Later voice says "刚把简历改完了" -> fuzzy matches and closes open todo!
+        counts2 = store.apply_voice_extractions("rec_2", {
+            "transcript": "终于把简历改完了",
+            "todos": [],
+            "completed": [{"title": "把简历改完了", "note": "总算搞定"}],
+            "signals": [],
+        })
+        assert counts2["completed"] == 1
+        ov2 = store.coach_overview()
+        assert ov2["stats"]["todo_count"] == 0
+        assert len(ov2["done"]) == 1
+        assert ov2["done"][0]["title"] == "改简历"
+
+        # 4) Sync Obsidian board
+        diary = Diary(settings.vault, settings.data_dir / "diary.lock")
+        board = diary.sync_tasks_board(ov2)
+        assert board is not None
+        text = Path(board).read_text(encoding="utf-8")
+        assert "哈尔娜最新督促与建议" in text
+        assert "改简历" in text
+
+    # 5) Test encrypted HTTP API /api/v1/coach/overview + toggle + delete
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM}
+    with TestClient(app) as client:
+        res = client.get("/api/v1/coach/overview", headers=headers)
+        assert res.status_code == 200
+        assert res.headers["x-vd-body-enc"] == ALGORITHM
+        body = json.loads(enc.open(enc.wire, res.content))
+        assert body["latest_feedback"]["mood"] == "annoyed"
+        done_id = body["done"][0]["id"]
+
+        res_toggle = client.post(f"/api/v1/coach/tasks/{done_id}/toggle", headers=headers)
+        assert res_toggle.status_code == 200
+        toggled = json.loads(enc.open(enc.wire, res_toggle.content))
+        assert toggled["status"] == "todo"
+
+        res_del = client.delete(f"/api/v1/coach/tasks/{done_id}", headers=headers)
+        assert res_del.status_code == 200
+
+        # 6) Encrypted app usage upload + overview readback
+        usage_plain = json.dumps({
+            "date": "2026-12-07",
+            "total_minutes": 95,
+            "recent_window_min": 30,
+            "apps": [
+                {"package": "com.ss.android.ugc.aweme", "label": "抖音", "total_minutes": 70, "recent_minutes": 24},
+                {"package": "tv.danmaku.bili", "label": "哔哩哔哩", "total_minutes": 25, "recent_minutes": 0},
+            ],
+        }, ensure_ascii=False).encode("utf-8")
+        usage_cipher = enc.seal(enc.wire, usage_plain)
+        res_usage = client.post(
+            "/api/v1/coach/usage",
+            content=usage_cipher,
+            headers={**headers, "X-VD-Body-Enc": ALGORITHM, "Content-Type": "application/octet-stream"},
+        )
+        assert res_usage.status_code == 200
+        saved_usage = json.loads(enc.open(enc.wire, res_usage.content))
+        assert saved_usage["apps"][0]["label"] == "抖音"
+        assert saved_usage["apps"][0]["recent_minutes"] == 24
+
+
+def test_parse_captioner_31_native_json():
+    inner = {
+        "sound_segments": [{"start_time": "00:00.00", "end_time": "00:01.20", "tag": ["敲键盘声"]}],
+        "speech_segments": [
+            {
+                "start": "00:01.25",
+                "end": "00:04.80",
+                "text": "今晚十点前得把方案写完，现在有点犯懒。",
+                "para": {"speech_mode": "正常说话", "speaker_index": [1], "speaker": ["青年男性"]},
+            }
+        ],
+        "background_segments": [{"start_time": "00:00.00", "end_time": "00:05.00", "description": ["室内安静"]}],
+        "speech_globals": {"speakers": ["说话人1"]},
+        "global": {
+            "scene": {"description": "用户在安静室内提到今晚十点前要写方案。", "topic": ["工作计划"]},
+            "emotion": {"overall": ["轻微疲惫"]},
+        },
+    }
+    doc = {"transcripts": [{"channel_id": 0, "text": json.dumps(inner, ensure_ascii=False)}]}
+    parsed = parse_captioner_31_payload(doc, usage={"input_tokens": 20, "output_tokens": 180})
+    assert "十点前" in parsed["transcript"]
+    assert parsed["segments"][0]["start_sec"] == 1.25
+    assert parsed["segments"][0]["end_sec"] == 4.8
+    assert parsed["segments"][0]["speaker"] == "说话人1"
+    assert parsed["mood"] == "轻微疲惫"
+    assert "工作计划" in parsed["scene"]
+    assert parsed["usage"]["prompt_tokens"] == 20
+    assert parsed["usage"]["completion_tokens"] == 180
+
+
+def test_staging_clarifications_and_daily_summary_pipeline(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    store = Store(settings.data_dir, enc)
+    with store.serve():
+        # Save usage snapshot + unclear voice note on 2026-12-07
+        store.save_usage_snapshot({
+            "date": "2026-12-07",
+            "total_minutes": 110,
+            "apps": [
+                {"package": "com.ss.android.ugc.aweme", "label": "抖音", "total_minutes": 65, "recent_minutes": 0},
+                {"package": "md.obsidian", "label": "Obsidian", "total_minutes": 45, "recent_minutes": 0},
+            ],
+        })
+        counts = store.apply_voice_extractions(
+            "rec_staging_1",
+            {
+                "transcript": "回头把那个东西改一下，对了今天测试跑通了",
+                "effective_notes": ["后端测试已跑通"],
+                "unclear_items": [
+                    {"quote": "回头把那个东西改一下", "question": "你提到的「那个东西」具体指哪件事？"}
+                ],
+                "todos": [],
+                "completed": [{"title": "跑通后端测试", "note": "全过"}],
+                "signals": [],
+            },
+            local_date="2026-12-07",
+        )
+        assert counts["clarifications"] == 1
+        open_clrs = store.list_open_clarifications(local_date="2026-12-07")
+        assert len(open_clrs) == 1
+        assert "那个东西" in open_clrs[0]["question"]
+
+        # Staging sync writes ONLY to 语音暂存, NOT main daily diary!
+        diary = Diary(settings.vault, settings.data_dir / "diary.lock")
+        paths, ok = diary.sync_staging(
+            {
+                "id": "rec_staging_1",
+                "started_at": "2026-12-07T15:10:00+08:00",
+                "ended_at": "2026-12-07T15:15:00+08:00",
+                "summary": "测试跑通与随口计划",
+                "mood": "平静",
+                "scene": "书桌",
+                "effective_notes": ["后端测试已跑通"],
+                "unclear_items": [{"quote": "回头把那个东西改一下", "question": "具体指哪件事？"}],
+                "transcript": "回头把那个东西改一下，对了今天测试跑通了",
+                "segments": [],
+            },
+            None,
+        )
+        assert ok is True
+        assert len(paths) == 1
+        assert "语音暂存/2026-12-07.md" in paths[0]
+        main_daily = settings.vault / "日志/2026/12/2026-12-07.md"
+        assert not main_daily.exists()
+        staging_text = Path(paths[0]).read_text(encoding="utf-8")
+        assert "有效信息" in staging_text
+        assert "待确认" in staging_text
+        assert "<details>" in staging_text
+
+        clr_board = diary.sync_clarifications_board(open_clrs)
+        assert clr_board is not None
+        assert "那个东西" in Path(clr_board).read_text(encoding="utf-8")
+
+    # Test encrypted summary generation & clarification resolve APIs
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM}
+    with TestClient(app) as client:
+        gen = client.post("/api/v1/summaries/2026-12-07/generate", headers=headers)
+        assert gen.status_code == 200
+        doc = json.loads(enc.open(enc.wire, gen.content))
+        assert doc["local_date"] == "2026-12-07"
+        assert doc["usage"]["total_minutes"] == 110
+        assert len(doc["follow_up_questions"]) == 1
+        assert len(doc["diary_paths"]) == 2
+        main_daily = settings.vault / "日志/2026/12/2026-12-07.md"
+        assert main_daily.exists()
+        daily_text = main_daily.read_text(encoding="utf-8")
+        assert "## 📊 每日综合总结" in daily_text
+        assert "抖音" in daily_text
+        assert "没说清" in daily_text
+
+        got = client.get("/api/v1/summaries/2026-12-07", headers=headers)
+        assert got.status_code == 200
+
+        clrs_resp = client.get("/api/v1/coach/clarifications?date=2026-12-07", headers=headers)
+        assert clrs_resp.status_code == 200
+        clr_list = json.loads(enc.open(enc.wire, clrs_resp.content))["items"]
+        assert len(clr_list) == 1
+
+        ans_cipher = enc.seal(enc.wire, json.dumps({"answer": "是指改一下周报封面"}).encode("utf-8"))
+        res_clr = client.post(
+            f"/api/v1/coach/clarifications/{clr_list[0]['id']}/resolve",
+            content=ans_cipher,
+            headers={**headers, "X-VD-Body-Enc": ALGORITHM, "Content-Type": "application/octet-stream"},
+        )
+        assert res_clr.status_code == 200
+        resolved = json.loads(enc.open(enc.wire, res_clr.content))
+        assert resolved["status"] == "resolved"
+        assert resolved["answer"] == "是指改一下周报封面"
+
+
+def test_encrypted_voice_input_text_endpoint(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    app = create_app(settings)
+    headers = {
+        "Authorization": f"Bearer {settings.token}",
+        "X-VD-Accept-Enc": ALGORITHM,
+        "X-VD-Body-Enc": ALGORITHM,
+        "Content-Type": "application/octet-stream",
+    }
+    body = {
+        "client_id": "dict-001",
+        "started_at": "2026-12-08T09:15:00+08:00",
+        "ended_at": "2026-12-08T09:15:06+08:00",
+        "text": "待会儿去买两瓶牛奶顺便取快递",
+        "source_app": "微信",
+    }
+    cipher = enc.seal(enc.wire, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    with TestClient(app) as client:
+        r1 = client.post("/api/v1/recordings/text", content=cipher, headers=headers)
+        assert r1.status_code == 201
+        d1 = json.loads(enc.open(enc.wire, r1.content))
+        assert d1["status"] == "completed"
+        assert d1["transcript"] == "待会儿去买两瓶牛奶顺便取快递"
+        assert "微信" in d1["scene"]
+
+        # Duplicate client_id is idempotent (HTTP 200, same id)
+        r2 = client.post("/api/v1/recordings/text", content=cipher, headers=headers)
+        assert r2.status_code == 200
+        d2 = json.loads(enc.open(enc.wire, r2.content))
+        assert d2["id"] == d1["id"]
+
+        # Text-only dictation has no audio file -> clean 404
+        ra = client.get(
+            f"/api/v1/recordings/{d1['id']}/audio",
+            headers={"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM},
+        )
+        assert ra.status_code == 404
+
+
+def test_life_location_places_stays_and_health_pipeline(tmp_path: Path, monkeypatch):
+    from voice_diary import life as life_mod
+
+    monkeypatch.setattr(
+        life_mod,
+        "fetch_weather",
+        lambda lat, lon, transport=None: {
+            "temperature_c": 21.5,
+            "apparent_c": 20.8,
+            "humidity_pct": 58,
+            "wind_kmh": 9.2,
+            "weather_code": 1,
+            "condition": "晴间多云",
+            "icon": "🌤️",
+            "temp_max_c": 24.0,
+            "temp_min_c": 14.0,
+            "rain_probability_pct": 15,
+            "advice": "昼夜温差大注意加减衣物",
+            "fetched_at": "2026-12-08T10:00:00+08:00",
+        },
+    )
+
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    app = create_app(settings)
+    headers = {
+        "Authorization": f"Bearer {settings.token}",
+        "X-VD-Accept-Enc": ALGORITHM,
+        "X-VD-Body-Enc": ALGORITHM,
+        "Content-Type": "application/octet-stream",
+    }
+
+    with TestClient(app) as client:
+        # 1) Save Home & Work places
+        home_req = enc.seal(enc.wire, json.dumps({
+            "category": "home", "name": "家", "lat": 31.2300, "lon": 121.4700, "address": "静安区XX路"
+        }).encode())
+        r_home = client.post("/api/v1/life/places", content=home_req, headers=headers)
+        assert r_home.status_code == 200
+
+        work_req = enc.seal(enc.wire, json.dumps({
+            "category": "work", "name": "公司", "lat": 31.2400, "lon": 121.5000, "address": "浦东新区XX大厦"
+        }).encode())
+        r_work = client.post("/api/v1/life/places", content=work_req, headers=headers)
+        assert r_work.status_code == 200
+
+        # 2) Upload morning Home pings + noon Work ping + Health snapshot
+        for rec_at, lat, lon in [
+            ("2026-12-08T08:00:00+08:00", 31.2301, 121.4701),
+            ("2026-12-08T09:30:00+08:00", 31.2302, 121.4700),
+            ("2026-12-08T10:00:00+08:00", 31.2401, 121.5001),
+        ]:
+            tel = enc.seal(enc.wire, json.dumps({
+                "location": {"lat": lat, "lon": lon, "recorded_at": rec_at, "address": "上海市"},
+                "health": {
+                    "date": "2026-12-08",
+                    "steps": 6820,
+                    "distance_km": 4.9,
+                    "active_calories_kcal": 290,
+                    "active_minutes": 42,
+                    "workouts": [{"type": "户外快走", "duration_minutes": 30, "calories_kcal": 180}],
+                    "heart_rate": {"latest_bpm": 74, "min_bpm": 58, "max_bpm": 118, "avg_bpm": 72, "resting_bpm": 60},
+                    "sleep": {"total_minutes": 445, "deep_minutes": 95, "light_minutes": 260, "rem_minutes": 90, "bedtime": "2026-12-07T23:40:00+08:00", "wake_time": "2026-12-08T07:05:00+08:00"},
+                    "from_health_connect": True,
+                },
+            }).encode())
+            r_tel = client.post("/api/v1/life/telemetry", content=tel, headers=headers)
+            assert r_tel.status_code == 200
+
+        ov_resp = client.get(
+            "/api/v1/life/overview?date=2026-12-08",
+            headers={"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM},
+        )
+        assert ov_resp.status_code == 200
+        ov = json.loads(enc.open(enc.wire, ov_resp.content))
+        assert ov["current_location"]["place_name"] == "公司"
+        assert ov["weather"]["condition"] == "晴间多云"
+        assert len(ov["stays"]) == 2
+        assert ov["stays"][0]["place_name"] == "家"
+        assert ov["stays"][0]["duration_minutes"] >= 90
+        assert ov["health"]["steps"] == 6820
+        assert ov["health"]["heart_rate"]["latest_bpm"] == 74
+        assert ov["health"]["sleep"]["total_minutes"] == 445
+
+        board = settings.vault / "Halna" / "生活记录" / "待办与状态.md"
+        assert board.exists()
+        text = board.read_text(encoding="utf-8")
+        assert "## 今日位置与天气" in text and "晴间多云" in text
+        assert "## 今日身体与健康" in text and "6820 步" in text and "74 bpm" in text and "7小时25分" in text
+
+
+def test_four_digit_pairing_flow_and_lockout(tmp_path: Path):
+    from base64 import b64encode
+
+    settings = make_settings(tmp_path)
+    app = create_app(settings)
+    auth = {"Authorization": f"Bearer {settings.token}"}
+    with TestClient(app) as client:
+        # Claim before start -> 400
+        assert client.post("/api/v1/pair/claim", json={"code": "1234"}).status_code == 400
+
+        # Start pairing -> 4-digit code
+        r_start = client.post("/api/v1/pair/start", headers=auth)
+        assert r_start.status_code == 200
+        code = r_start.json()["code"]
+        assert len(code) == 4 and code.isdigit()
+
+        # Wrong code -> 403
+        wrong = f"{(int(code) + 1) % 10000:04d}"
+        assert client.post("/api/v1/pair/claim", json={"code": wrong}).status_code == 403
+
+        # Right code -> returns token & encryption_key, then burns code (single-use)
+        r_ok = client.post("/api/v1/pair/claim", json={"code": code})
+        assert r_ok.status_code == 200
+        creds = r_ok.json()
+        assert creds["token"] == settings.token
+        assert creds["encryption_key"] == b64encode(settings.key).decode("ascii")
+        assert client.post("/api/v1/pair/claim", json={"code": code}).status_code == 400
+
+        # 5 wrong attempts burn the code immediately
+        code2 = client.post("/api/v1/pair/start", headers=auth).json()["code"]
+        wrong2 = f"{(int(code2) + 1) % 10000:04d}"
+        for _ in range(4):
+            assert client.post("/api/v1/pair/claim", json={"code": wrong2}).status_code == 403
+        assert client.post("/api/v1/pair/claim", json={"code": wrong2}).status_code == 429
+        # Even the real code is now burned
+        assert client.post("/api/v1/pair/claim", json={"code": code2}).status_code == 400
+
+
+

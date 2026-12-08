@@ -1,0 +1,641 @@
+package com.halna.voicediary.data
+
+import android.content.Context
+import com.halna.voicediary.recording.PcmToM4aEncoder
+import com.halna.voicediary.recording.RecordingStateHolder
+import com.halna.voicediary.security.SecurePrefs
+import com.halna.voicediary.security.VaultCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Collections
+import java.util.UUID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RecordingRepository(context: Context) {
+    private val appContext = context.applicationContext
+    val prefs = SecurePrefs(appContext)
+    private val db = RecordingDatabase(appContext)
+    val api = ApiClient(prefs)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val encodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val inFlightTempFiles = Collections.synchronizedSet(mutableSetOf<String>())
+    private val isoFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.of("Asia/Shanghai"))
+
+    private val _recordings = MutableStateFlow<List<RecordingEntry>>(emptyList())
+    val recordings: StateFlow<List<RecordingEntry>> = _recordings.asStateFlow()
+
+    private val _health = MutableStateFlow<HealthStatus?>(null)
+    val health: StateFlow<HealthStatus?> = _health.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _coachOverview = MutableStateFlow(CoachOverview())
+    val coachOverview: StateFlow<CoachOverview> = _coachOverview.asStateFlow()
+
+    private val _lifeOverview = MutableStateFlow(LifeOverview())
+    val lifeOverview: StateFlow<LifeOverview> = _lifeOverview.asStateFlow()
+
+    init {
+        scope.launch {
+            reloadFromDb()
+            refreshHealth()
+            syncPendingAndRefresh()
+        }
+    }
+
+    fun vaultAudioDir(): File = File(appContext.noBackupFilesDir, "vault_audio").apply { mkdirs() }
+
+    fun playbackCacheDir(): File = File(appContext.cacheDir, "play_tmp").apply { mkdirs() }
+
+    fun wipePlaybackCache() {
+        playbackCacheDir().listFiles()?.forEach { VaultCrypto.shredFile(it) }
+    }
+
+    fun wipePlaybackCacheAsync() {
+        scope.launch { wipePlaybackCache() }
+    }
+
+    suspend fun reloadFromDb() = withContext(Dispatchers.IO) {
+        _recordings.value = db.listAll()
+    }
+
+    suspend fun refreshHealth(): HealthStatus {
+        val status = api.checkHealth()
+        _health.value = status
+        return status
+    }
+
+    fun markTempFileActive(fileName: String) {
+        inFlightTempFiles.add(fileName)
+    }
+
+    fun unmarkTempFileActive(fileName: String) {
+        inFlightTempFiles.remove(fileName)
+    }
+
+    /**
+     * Encodes, encrypts, and persists a finished PCM segment on an application-scoped dispatcher
+     * so stopping or destroying RecordingForegroundService NEVER cancels saving audio already recorded.
+     */
+    fun enqueueFinalizePcm(
+        clientId: String,
+        pcmFile: File,
+        startedMs: Long,
+        endedMs: Long,
+        pcmBytes: Long,
+        hadSpeech: Boolean,
+        forceSave: Boolean,
+        sampleRate: Int = 16000
+    ): Job {
+        markTempFileActive(pcmFile.name)
+        return encodeScope.launch {
+            try {
+                finalizePcmInternal(
+                    clientId = clientId,
+                    pcmFile = pcmFile,
+                    startedMs = startedMs,
+                    endedMs = endedMs,
+                    pcmBytes = pcmBytes,
+                    hadSpeech = hadSpeech,
+                    forceSave = forceSave,
+                    sampleRate = sampleRate
+                )
+            } finally {
+                unmarkTempFileActive(pcmFile.name)
+            }
+        }
+    }
+
+    /**
+     * Recovers any leftover .pcm.tmp files from an unexpected crash or OS process kill
+     * instead of discarding them. Tiny (<0.8s) or stale .m4a.tmp files are shredded.
+     */
+    fun recoverOrphanedPcmFilesAsync() {
+        encodeScope.launch {
+            val dir = vaultAudioDir()
+            val files = dir.listFiles() ?: return@launch
+            for (f in files) {
+                if (inFlightTempFiles.contains(f.name)) continue
+                when {
+                    f.name.endsWith(".m4a.tmp") -> VaultCrypto.shredFile(f)
+                    f.name.endsWith(".pcm.tmp") -> {
+                        val size = f.length()
+                        val minBytes = 16000L * 2L * 8L / 10L // 0.8s
+                        if (size < minBytes) {
+                            VaultCrypto.shredFile(f)
+                        } else {
+                            val cid = f.name.removeSuffix(".pcm.tmp").ifBlank {
+                                "vd_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                            }
+                            val durationMs = (size * 1000L) / (16000L * 2L)
+                            val endedMs = f.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                            val startedMs = (endedMs - durationMs).coerceAtLeast(0L)
+                            finalizePcmInternal(
+                                clientId = cid,
+                                pcmFile = f,
+                                startedMs = startedMs,
+                                endedMs = endedMs,
+                                pcmBytes = size,
+                                hadSpeech = true,
+                                forceSave = true,
+                                sampleRate = 16000
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun finalizePcmInternal(
+        clientId: String,
+        pcmFile: File,
+        startedMs: Long,
+        endedMs: Long,
+        pcmBytes: Long,
+        hadSpeech: Boolean,
+        forceSave: Boolean,
+        sampleRate: Int
+    ) {
+        if (!pcmFile.exists()) return
+        val actualBytes = pcmBytes.coerceAtLeast(pcmFile.length())
+        val durationMs = ((actualBytes * 1000L) / (sampleRate * 2L)).coerceAtLeast((endedMs - startedMs).coerceAtLeast(0L))
+        val skipSilence = prefs.skipSilenceSegments
+        val minDurationMs = if (forceSave) 800L else 1200L
+        val minBytes = (sampleRate * 2L * minDurationMs) / 1000L
+        val tooShort = durationMs < minDurationMs || actualBytes < minBytes
+
+        if (tooShort || (!forceSave && skipSilence && !hadSpeech)) {
+            VaultCrypto.shredFile(pcmFile)
+            return
+        }
+
+        val dir = vaultAudioDir()
+        val m4aTemp = File(dir, "$clientId.m4a.tmp")
+        val encFile = File(dir, "$clientId.vdenc")
+        markTempFileActive(m4aTemp.name)
+        try {
+            PcmToM4aEncoder.encode(
+                pcmFile = pcmFile,
+                outM4aFile = m4aTemp,
+                sampleRate = sampleRate,
+                channelCount = 1,
+                bitRate = 32000
+            )
+            VaultCrypto.shredFile(pcmFile)
+
+            val m4aLen = m4aTemp.length()
+            if (!m4aTemp.exists() || m4aLen < 512L) {
+                VaultCrypto.shredFile(m4aTemp)
+                return
+            }
+
+            VaultCrypto.encryptFileAndShredSource(m4aTemp, encFile)
+            val entry = RecordingEntry(
+                clientId = clientId,
+                localEncPath = encFile.absolutePath,
+                startedAt = isoFormatter.format(Instant.ofEpochMilli(startedMs)),
+                endedAt = isoFormatter.format(Instant.ofEpochMilli(endedMs)),
+                durationMs = durationMs,
+                fileSizeBytes = m4aLen,
+                status = RecordingEntry.STATUS_LOCAL_PENDING,
+                createdAtMs = startedMs
+            )
+            db.upsert(entry)
+            reloadFromDb()
+            RecordingStateHolder.update {
+                it.copy(sessionSegmentsSaved = it.sessionSegmentsSaved + 1)
+            }
+            scope.launch { uploadSingle(entry.clientId) }
+        } catch (_: Exception) {
+            VaultCrypto.shredFile(pcmFile)
+            VaultCrypto.shredFile(m4aTemp)
+        } finally {
+            unmarkTempFileActive(m4aTemp.name)
+        }
+    }
+
+    fun saveNewLocalRecording(entry: RecordingEntry) {
+        scope.launch {
+            db.upsert(entry)
+            reloadFromDb()
+            uploadSingle(entry.clientId)
+        }
+    }
+
+    fun enqueueDictationText(
+        text: String,
+        sourceApp: String,
+        sourcePackage: String,
+        startedMs: Long,
+        endedMs: Long
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.length < 2) return
+        val clientId = "dict_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val startSafe = startedMs.coerceAtMost(endedMs)
+        val endSafe = endedMs.coerceAtLeast(startSafe + 1000L)
+        val sceneLabel = if (sourceApp.isNotBlank()) "语音输入 · $sourceApp" else "语音输入"
+        val entry = RecordingEntry(
+            clientId = clientId,
+            localEncPath = null,
+            startedAt = isoFormatter.format(Instant.ofEpochMilli(startSafe)),
+            endedAt = isoFormatter.format(Instant.ofEpochMilli(endSafe)),
+            durationMs = (endSafe - startSafe).coerceAtLeast(1000L),
+            fileSizeBytes = 0L,
+            status = RecordingEntry.STATUS_LOCAL_PENDING,
+            transcript = cleaned,
+            summary = cleaned.take(48) + if (cleaned.length > 48) "…" else "",
+            mood = "日常",
+            scene = sceneLabel,
+            speakers = listOf("自己"),
+            createdAtMs = startSafe
+        )
+        scope.launch {
+            db.upsert(entry)
+            reloadFromDb()
+            RecordingStateHolder.update {
+                it.copy(sessionSegmentsSaved = it.sessionSegmentsSaved + 1)
+            }
+            uploadDictationSingle(entry.clientId, sourceApp, sourcePackage)
+        }
+    }
+
+    private suspend fun uploadDictationSingle(
+        clientId: String,
+        sourceApp: String = "",
+        sourcePackage: String = ""
+    ) {
+        val item = db.findByClientId(clientId) ?: return
+        if (item.transcript.isBlank() || !prefs.isServerConfigured()) return
+        try {
+            db.upsert(item.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
+            reloadFromDb()
+            val derivedApp = sourceApp.ifBlank {
+                item.scene.removePrefix("语音输入 · ").takeIf { it != item.scene }.orEmpty()
+            }
+            val remote = api.uploadDictationText(
+                clientId = item.clientId,
+                startedAt = item.startedAt,
+                endedAt = item.endedAt,
+                text = item.transcript,
+                sourceApp = derivedApp,
+                sourcePackage = sourcePackage
+            )
+            db.upsert(remote.copy(localEncPath = null, createdAtMs = item.createdAtMs))
+            reloadFromDb()
+        } catch (e: Exception) {
+            db.upsert(
+                item.copy(
+                    status = RecordingEntry.STATUS_FAILED,
+                    errorMessage = e.message ?: "上传失败，稍后自动重试"
+                )
+            )
+            reloadFromDb()
+        }
+    }
+
+    fun triggerSync() {
+        scope.launch {
+            syncPendingAndRefresh()
+        }
+    }
+
+    suspend fun syncPendingAndRefresh() {
+        if (_isSyncing.value) return
+        _isSyncing.value = true
+        try {
+            refreshHealth()
+            if (!prefs.isServerConfigured()) {
+                reloadFromDb()
+                return
+            }
+            // 1) Upload any local pending / failed-upload items (audio or text-only voice dictations)
+            val localItems = db.listAll()
+            for (item in localItems) {
+                val needsUpload = item.status == RecordingEntry.STATUS_LOCAL_PENDING ||
+                    (item.status == RecordingEntry.STATUS_FAILED && item.serverId == null)
+                if (!needsUpload) continue
+                if (!item.localEncPath.isNullOrBlank() && File(item.localEncPath).exists()) {
+                    uploadSingle(item.clientId)
+                } else if (item.localEncPath.isNullOrBlank() && item.transcript.isNotBlank()) {
+                    uploadDictationSingle(item.clientId)
+                }
+            }
+            // 2) Pull latest status/transcripts from server (up to 600 items for week/month views)
+            val remoteList = buildList {
+                var offset = 0
+                val pageSize = 200
+                repeat(3) {
+                    val page = runCatching { api.listRecordings(limit = pageSize, offset = offset) }.getOrNull()
+                        ?: return@repeat
+                    addAll(page)
+                    if (page.size < pageSize) return@buildList
+                    offset += pageSize
+                }
+            }
+            if (remoteList.isNotEmpty()) {
+                for (remote in remoteList) {
+                    val existing = db.findByClientId(remote.clientId)
+                        ?: remote.serverId?.let { db.findByServerId(it) }
+                    val merged = remote.copy(
+                        localEncPath = existing?.localEncPath,
+                        createdAtMs = existing?.createdAtMs ?: remote.createdAtMs
+                    )
+                    db.upsert(merged)
+                }
+                reloadFromDb()
+            }
+            // 3) Upload today's app usage + location/health telemetry + pull coach & life overviews
+            syncUsageSnapshotInternal()
+            syncLifeTelemetryInternal()
+            refreshCoachOverview()
+        } finally {
+            _isSyncing.value = false
+        }
+    }
+
+    fun triggerUsageSync() {
+        scope.launch {
+            syncUsageSnapshotInternal()
+            syncLifeTelemetryInternal()
+        }
+    }
+
+    fun triggerLifeSync() {
+        scope.launch {
+            syncLifeTelemetryInternal()
+        }
+    }
+
+    private suspend fun syncLifeTelemetryInternal() {
+        val loc = runCatching {
+            com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext)
+        }.getOrNull()
+        val health = runCatching {
+            com.halna.voicediary.recording.HealthDataCollector.collectToday(appContext)
+        }.getOrNull()
+
+        // Immediately reflect local location/health even before server responds
+        val cur = _lifeOverview.value
+        val localMergedLoc = if (loc != null) {
+            LifeLocation(
+                lat = loc.lat,
+                lon = loc.lon,
+                accuracyM = loc.accuracyM?.toDouble(),
+                placeName = cur.currentLocation?.placeName?.ifBlank { null }
+                    ?: loc.poi.ifBlank { loc.address.ifBlank { loc.district.ifBlank { loc.city } } },
+                address = loc.address,
+                city = loc.city,
+                district = loc.district,
+                poi = loc.poi,
+                recordedAt = loc.recordedAt
+            )
+        } else cur.currentLocation
+
+        val localMergedHealth = if (health != null) {
+            LifeHealth(
+                date = health.date,
+                steps = health.steps,
+                distanceKm = health.distanceKm,
+                activeCaloriesKcal = health.activeCaloriesKcal,
+                activeMinutes = health.activeMinutes,
+                workouts = health.workouts.map { LifeWorkout(it.type, it.durationMinutes, it.caloriesKcal, it.startedAt) },
+                heartRate = health.heartRate?.let {
+                    LifeHeartRate(it.latestBpm, it.avgBpm, it.minBpm, it.maxBpm, it.restingBpm, it.measuredAt)
+                },
+                sleep = health.sleep?.let {
+                    LifeSleep(it.totalMinutes, it.deepMinutes, it.lightMinutes, it.remMinutes, it.awakeMinutes, it.bedtime, it.wakeTime)
+                },
+                source = health.source
+            )
+        } else cur.health
+
+        _lifeOverview.value = cur.copy(currentLocation = localMergedLoc, health = localMergedHealth)
+
+        if (!prefs.isServerConfigured()) return
+        if (loc != null || health != null) {
+            runCatching { api.uploadLifeTelemetry(loc, health) }.getOrNull()?.let { remote ->
+                _lifeOverview.value = remote
+                return
+            }
+        }
+        runCatching { api.fetchLifeOverview() }.getOrNull()?.let { remote ->
+            _lifeOverview.value = remote
+        }
+    }
+
+    fun saveCurrentPlace(category: String, name: String) {
+        scope.launch {
+            if (!prefs.isServerConfigured()) return@launch
+            val freshLoc = runCatching {
+                com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext)
+            }.getOrNull()
+            val lat = freshLoc?.lat ?: _lifeOverview.value.currentLocation?.lat ?: return@launch
+            val lon = freshLoc?.lon ?: _lifeOverview.value.currentLocation?.lon ?: return@launch
+            val addr = freshLoc?.address?.ifBlank { null }
+                ?: _lifeOverview.value.currentLocation?.address
+                ?: ""
+            runCatching {
+                api.saveLifePlace(
+                    category = category,
+                    name = name,
+                    lat = lat,
+                    lon = lon,
+                    address = addr
+                )
+            }.getOrNull()?.let { remote ->
+                _lifeOverview.value = remote
+            }
+        }
+    }
+
+    fun deleteSavedPlace(placeId: String) {
+        scope.launch {
+            if (!prefs.isServerConfigured()) return@launch
+            runCatching { api.deleteLifePlace(placeId) }.getOrNull()?.let { remote ->
+                _lifeOverview.value = remote
+            }
+        }
+    }
+
+    private suspend fun syncUsageSnapshotInternal() {
+        val localSnap = runCatching {
+            com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
+        }.getOrNull() ?: return
+        _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
+        if (prefs.isServerConfigured()) {
+            runCatching { api.uploadUsageSnapshot(localSnap) }
+        }
+    }
+
+    suspend fun refreshCoachOverview() {
+        val localSnap = runCatching {
+            com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
+        }.getOrNull()
+        if (!prefs.isServerConfigured()) {
+            if (localSnap != null) {
+                _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
+            }
+            return
+        }
+        runCatching { api.fetchCoachOverview() }.getOrNull()?.let { ov ->
+            _coachOverview.value = if (ov.usageToday == null && localSnap != null) {
+                ov.copy(usageToday = localSnap)
+            } else {
+                ov
+            }
+        }
+    }
+
+    fun toggleCoachTask(taskId: String) {
+        scope.launch {
+            if (!prefs.isServerConfigured()) return@launch
+            runCatching { api.toggleCoachTask(taskId) }
+            refreshCoachOverview()
+        }
+    }
+
+    fun deleteCoachTask(taskId: String) {
+        scope.launch {
+            if (!prefs.isServerConfigured()) return@launch
+            runCatching { api.deleteCoachTask(taskId) }
+            refreshCoachOverview()
+        }
+    }
+
+    suspend fun uploadSingle(clientId: String) {
+        if (!prefs.isServerConfigured()) return
+        val current = db.findByClientId(clientId) ?: return
+        val path = current.localEncPath ?: return
+        val encFile = File(path)
+        if (!encFile.exists()) return
+
+        db.upsert(current.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
+        reloadFromDb()
+
+        try {
+            val plainAudio = VaultCrypto.decryptBytes(encFile.readBytes())
+            val uploaded = try {
+                api.uploadRecording(current, plainAudio)
+            } finally {
+                plainAudio.fill(0)
+            }
+            val merged = uploaded.copy(localEncPath = current.localEncPath, createdAtMs = current.createdAtMs)
+            db.upsert(merged)
+            reloadFromDb()
+            if (merged.serverId != null &&
+                (merged.status == RecordingEntry.STATUS_QUEUED || merged.status == RecordingEntry.STATUS_TRANSCRIBING)
+            ) {
+                pollUntilSettled(merged.clientId, merged.serverId)
+            }
+        } catch (e: Exception) {
+            db.upsert(
+                current.copy(
+                    status = RecordingEntry.STATUS_LOCAL_PENDING,
+                    errorMessage = e.message ?: "上传失败，将在有网时自动重试"
+                )
+            )
+            reloadFromDb()
+        }
+    }
+
+    private fun pollUntilSettled(clientId: String, serverId: String) {
+        scope.launch {
+            // Adaptive backoff cuts background radio wakeups ~3x while keeping short clips snappy
+            var elapsedMs = 0L
+            var attempt = 0
+            while (elapsedMs < 240_000L) {
+                val waitMs = when {
+                    attempt < 2 -> 3_000L
+                    attempt < 5 -> 5_000L
+                    attempt < 10 -> 8_000L
+                    else -> 12_000L
+                }
+                delay(waitMs)
+                elapsedMs += waitMs
+                attempt += 1
+                val latest = runCatching { api.getRecording(serverId) }.getOrNull() ?: continue
+                val existing = db.findByClientId(clientId)
+                val merged = latest.copy(
+                    localEncPath = existing?.localEncPath,
+                    createdAtMs = existing?.createdAtMs ?: latest.createdAtMs
+                )
+                db.upsert(merged)
+                reloadFromDb()
+                if (merged.status != RecordingEntry.STATUS_QUEUED &&
+                    merged.status != RecordingEntry.STATUS_TRANSCRIBING
+                ) {
+                    refreshCoachOverview()
+                    return@launch
+                }
+            }
+        }
+    }
+
+    fun retryRecording(entry: RecordingEntry) {
+        scope.launch {
+            if (entry.serverId == null) {
+                uploadSingle(entry.clientId)
+            } else if (prefs.isServerConfigured()) {
+                runCatching {
+                    val updated = api.retryRecording(entry.serverId)
+                    db.upsert(updated.copy(localEncPath = entry.localEncPath, createdAtMs = entry.createdAtMs))
+                    reloadFromDb()
+                    pollUntilSettled(entry.clientId, entry.serverId)
+                }.onFailure { err ->
+                    db.upsert(entry.copy(errorMessage = err.message ?: "重试失败"))
+                    reloadFromDb()
+                }
+            }
+        }
+    }
+
+    fun deleteRecording(entry: RecordingEntry) {
+        scope.launch {
+            entry.localEncPath?.let { VaultCrypto.shredFile(File(it)) }
+            if (entry.serverId != null && prefs.isServerConfigured()) {
+                runCatching { api.deleteRecording(entry.serverId) }
+            }
+            db.deleteByClientId(entry.clientId)
+            reloadFromDb()
+        }
+    }
+
+    /**
+     * Decrypt local encrypted audio (or download & decrypt from server) into a short-lived
+     * temp file inside app-private cacheDir for MediaPlayer playback.
+     */
+    suspend fun preparePlayableTempFile(entry: RecordingEntry): File = withContext(Dispatchers.IO) {
+        wipePlaybackCache()
+        val outFile = File(playbackCacheDir(), "play_${System.currentTimeMillis()}.m4a")
+        val localPath = entry.localEncPath
+        val plainBytes = if (!localPath.isNullOrBlank() && File(localPath).exists()) {
+            VaultCrypto.decryptBytes(File(localPath).readBytes())
+        } else if (entry.serverId != null && prefs.isServerConfigured()) {
+            api.downloadAudio(entry.serverId)
+        } else {
+            throw IllegalStateException("本地和服务器均未找到该录音文件")
+        }
+        try {
+            outFile.writeBytes(plainBytes)
+        } finally {
+            plainBytes.fill(0)
+        }
+        outFile
+    }
+}

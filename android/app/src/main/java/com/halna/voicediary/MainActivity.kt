@@ -1,0 +1,325 @@
+package com.halna.voicediary
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.lifecycleScope
+import com.halna.voicediary.data.AppUpdater
+import com.halna.voicediary.data.RecordingEntry
+import com.halna.voicediary.data.ReleaseInfo
+import com.halna.voicediary.recording.AudioPlayerController
+import com.halna.voicediary.recording.HealthDataCollector
+import com.halna.voicediary.recording.KeepAliveService
+import com.halna.voicediary.recording.LocationCollector
+import com.halna.voicediary.recording.RecordingForegroundService
+import com.halna.voicediary.recording.RecordingStateHolder
+import com.halna.voicediary.ui.HomeScreen
+import com.halna.voicediary.ui.RecordingDetailSheet
+import com.halna.voicediary.ui.SettingsSheet
+import com.halna.voicediary.ui.UpdateSheet
+import com.halna.voicediary.ui.theme.VoiceDiaryTheme
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+
+    private val repo get() = (application as VoiceDiaryApp).repository
+    private lateinit var player: AudioPlayerController
+    private var hasMicPermission by mutableStateOf(false)
+    private var hasLocationPermission by mutableStateOf(false)
+    private var hasBackgroundLocation by mutableStateOf(false)
+    private var hasActivityPermission by mutableStateOf(false)
+    private var healthConnectAvailable by mutableStateOf(false)
+    private var hasHealthConnectPermission by mutableStateOf(false)
+    private var latestRelease by mutableStateOf<ReleaseInfo?>(null)
+    private var autoStartAttempted = false
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        hasMicPermission = grants[Manifest.permission.RECORD_AUDIO] == true || checkMicGranted()
+        refreshLifePermissionStates()
+        if (hasMicPermission && repo.prefs.autoRecordOnOpen && !RecordingStateHolder.state.value.isRecording) {
+            RecordingForegroundService.start(this, vibrate = true)
+        }
+    }
+
+    private val lifePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshLifePermissionStates()
+        repo.triggerLifeSync()
+    }
+
+    private val healthConnectLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted ->
+        hasHealthConnectPermission = granted.isNotEmpty()
+        refreshLifePermissionStates()
+        repo.triggerLifeSync()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        requestHighRefreshRate()
+        applyScreenSecurity(repo.prefs.screenSecurityEnabled)
+
+        player = AudioPlayerController(repo)
+        hasMicPermission = checkMicGranted()
+        refreshLifePermissionStates()
+        lifecycleScope.launch {
+            runCatching { AppUpdater.checkLatestRelease() }.getOrNull()?.let { latestRelease = it }
+        }
+
+        if (repo.prefs.keepAliveEnabled) {
+            KeepAliveService.start(this)
+        }
+
+        if (!hasMicPermission) {
+            requestRequiredPermissions()
+        } else if (repo.prefs.autoRecordOnOpen && !autoStartAttempted) {
+            autoStartAttempted = true
+            RecordingForegroundService.start(this, vibrate = false)
+        }
+
+        setContent {
+            VoiceDiaryTheme {
+                val recordings by repo.recordings.collectAsState()
+                val coachOverview by repo.coachOverview.collectAsState()
+                val lifeOverview by repo.lifeOverview.collectAsState()
+                val playbackState by player.state.collectAsState()
+                val health by repo.health.collectAsState()
+                val isSyncing by repo.isSyncing.collectAsState()
+                val isServerConfigured by repo.prefs.isServerConfiguredFlow.collectAsState()
+
+                var selectedClientId by remember { mutableStateOf<String?>(null) }
+                var showSettings by remember { mutableStateOf(false) }
+                var showUpdater by remember { mutableStateOf(false) }
+
+                val selectedEntry: RecordingEntry? = selectedClientId?.let { id ->
+                    recordings.firstOrNull { it.clientId == id }
+                }
+
+                HomeScreen(
+                    recordings = recordings,
+                    coachOverview = coachOverview,
+                    lifeOverview = lifeOverview,
+                    playbackState = playbackState,
+                    health = health,
+                    isSyncing = isSyncing,
+                    hasMicPermission = hasMicPermission,
+                    hasLocationPermission = hasLocationPermission,
+                    hasBackgroundLocation = hasBackgroundLocation,
+                    hasActivityPermission = hasActivityPermission,
+                    healthConnectAvailable = healthConnectAvailable,
+                    hasHealthConnectPermission = hasHealthConnectPermission,
+                    hasAppUpdate = latestRelease?.isUpdateAvailable == true,
+                    isServerConfigured = isServerConfigured,
+                    initialViewMode = repo.prefs.timelineViewMode,
+                    onViewModeChanged = { mode -> repo.prefs.timelineViewMode = mode },
+                    onToggleRecording = { wantStart ->
+                        if (wantStart) {
+                            if (!checkMicGranted()) {
+                                requestRequiredPermissions()
+                            } else {
+                                RecordingForegroundService.start(this, vibrate = true)
+                            }
+                        } else {
+                            RecordingForegroundService.stop(this, vibrate = true)
+                        }
+                    },
+                    onSplitNow = { RecordingForegroundService.splitNow(this) },
+                    onRequestMicPermission = { requestRequiredPermissions() },
+                    onRequestLocationPermission = { requestLocationPermissions() },
+                    onRequestBackgroundLocation = { requestBackgroundLocationPermission() },
+                    onRequestActivityPermission = { requestActivityPermission() },
+                    onRequestHealthConnect = { requestHealthConnectPermissions() },
+                    onOpenHealthConnectSettings = { HealthDataCollector.openHealthConnectSettings(this) },
+                    onRefresh = { repo.triggerSync() },
+                    onRefreshLife = { repo.triggerLifeSync() },
+                    onSavePlace = { cat, name -> repo.saveCurrentPlace(cat, name) },
+                    onDeletePlace = { id -> repo.deleteSavedPlace(id) },
+                    onOpenSettings = { showSettings = true },
+                    onOpenUpdater = { showUpdater = true },
+                    onSelectRecording = { entry -> selectedClientId = entry.clientId },
+                    onTogglePlay = { entry -> player.togglePlay(entry) },
+                    onToggleCoachTask = { id -> repo.toggleCoachTask(id) },
+                    onDeleteCoachTask = { id -> repo.deleteCoachTask(id) }
+                )
+
+                if (selectedEntry != null) {
+                    RecordingDetailSheet(
+                        entry = selectedEntry,
+                        playbackState = playbackState,
+                        onDismiss = { selectedClientId = null },
+                        onTogglePlay = { player.togglePlay(selectedEntry) },
+                        onSeek = { ms -> player.seekTo(ms) },
+                        onRetry = { repo.retryRecording(selectedEntry) },
+                        onDelete = {
+                            if (playbackState.playingClientId == selectedEntry.clientId) {
+                                player.stop()
+                            }
+                            repo.deleteRecording(selectedEntry)
+                        }
+                    )
+                }
+
+                if (showSettings) {
+                    SettingsSheet(
+                        repository = repo,
+                        latestRelease = latestRelease,
+                        onOpenUpdater = {
+                            showSettings = false
+                            showUpdater = true
+                        },
+                        onDismiss = { showSettings = false },
+                        onScreenSecurityChanged = { enabled -> applyScreenSecurity(enabled) }
+                    )
+                }
+
+                if (showUpdater) {
+                    UpdateSheet(
+                        initialRelease = latestRelease,
+                        onReleaseChecked = { info -> latestRelease = info },
+                        onDismiss = { showUpdater = false }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        RecordingStateHolder.isUiForeground = true
+    }
+
+    override fun onStop() {
+        RecordingStateHolder.isUiForeground = false
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hasMicPermission = checkMicGranted()
+        refreshLifePermissionStates()
+        repo.triggerSync()
+    }
+
+    private fun refreshLifePermissionStates() {
+        hasLocationPermission = LocationCollector.hasLocationPermission(this)
+        hasBackgroundLocation = LocationCollector.hasBackgroundLocationPermission(this)
+        hasActivityPermission = HealthDataCollector.hasActivityRecognitionPermission(this)
+        healthConnectAvailable = HealthDataCollector.isHealthConnectAvailable(this)
+        if (healthConnectAvailable) {
+            lifecycleScope.launch {
+                hasHealthConnectPermission = HealthDataCollector.hasAnyHealthConnectPermission(this@MainActivity)
+            }
+        } else {
+            hasHealthConnectPermission = false
+        }
+    }
+
+    private fun requestLocationPermissions() {
+        lifePermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        )
+    }
+
+    private fun requestBackgroundLocationPermission() {
+        if (!LocationCollector.hasLocationPermission(this)) {
+            requestLocationPermissions()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            lifePermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+        }
+    }
+
+    private fun requestActivityPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            lifePermissionLauncher.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
+        }
+    }
+
+    private fun requestHealthConnectPermissions() {
+        if (HealthDataCollector.isHealthConnectAvailable(this)) {
+            runCatching {
+                healthConnectLauncher.launch(HealthDataCollector.HEALTH_CONNECT_PERMISSIONS)
+            }.onFailure {
+                HealthDataCollector.openHealthConnectSettings(this)
+            }
+        } else {
+            HealthDataCollector.openHealthConnectSettings(this)
+        }
+    }
+
+    override fun onDestroy() {
+        player.stop()
+        super.onDestroy()
+    }
+
+    private fun checkMicGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestRequiredPermissions() {
+        val perms = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun requestHighRefreshRate() {
+        runCatching {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = activeDisplay.mode
+            val bestMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            if (bestMode.refreshRate > currentMode.refreshRate || bestMode.modeId != currentMode.modeId) {
+                val lp = window.attributes
+                lp.preferredDisplayModeId = bestMode.modeId
+                window.attributes = lp
+            }
+        }
+    }
+
+    private fun applyScreenSecurity(enabled: Boolean) {
+        if (enabled) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+}

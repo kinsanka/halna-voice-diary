@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean Google Material 3 geometric voice waveform + mic capsule -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,32c-4.42,0 -8,3.58 -8,8v14c0,4.42 3.58,8 8,8s8,-3.58 8,-8V40C62,35.58 58.42,32 54,32z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,44c-1.66,0 -3,1.34 -3,3v7c0,1.66 1.34,3 3,3s3,-1.34 3,-3v-7C41,45.34 39.66,44 38,44z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M70,44c-1.66,0 -3,1.34 -3,3v7c0,1.66 1.34,3 3,3s3,-1.34 3,-3v-7C73,45.34 71.66,44 70,44z" />
+    <path
+        android:fillColor="#D2E3FC"
+        android:pathData="M54,68c-7.73,0 -14,-6.27 -14,-14h-4c0,9.12 6.84,16.65 15.67,17.83V78h4.66v-6.17C65.16,70.65 72,63.12 72,54h-4C68,61.73 61.73,68 54,68z" />
+</vector>

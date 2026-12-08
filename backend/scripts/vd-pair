@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Generate a one-time 4-digit pairing code (valid 5 min, max 5 tries) for the ShengJi Android app."""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ENV_PATH = Path.home() / ".config" / "halna-voice-diary.env"
+
+
+def read_env(path: Path) -> dict[str, str]:
+    vals: dict[str, str] = {}
+    if not path.is_file():
+        return vals
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        vals[k.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+def main() -> int:
+    env = read_env(ENV_PATH)
+    token = os.environ.get("VOICE_DIARY_TOKEN", env.get("VOICE_DIARY_TOKEN", "")).strip()
+    port = os.environ.get("VOICE_DIARY_PORT", env.get("VOICE_DIARY_PORT", "8765")).strip()
+    if not token:
+        print(f"错误：未在 {ENV_PATH} 找到 VOICE_DIARY_TOKEN", file=sys.stderr)
+        return 1
+
+    url = f"http://127.0.0.1:{port}/api/v1/pair/start"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        headers={"Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        print(f"生成配对码失败 (HTTP {e.code})：{e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"无法连接本机声记后端 ({url})：{e}", file=sys.stderr)
+        print("请检查服务状态：systemctl --user status halna-voice-diary.service", file=sys.stderr)
+        return 1
+
+    code = str(data.get("code", ""))
+    spaced = " ".join(code)
+    exp = str(data.get("expires_at", ""))[11:19]
+    ttl_min = max(1, int(data.get("ttl_seconds", 300)) // 60)
+    max_try = int(data.get("max_attempts", 5))
+    print("┌────────────────────────────────────┐")
+    print(f"│   声记 4 位配对码：  {spaced}        │")
+    print(f"│   有效期：{ttl_min} 分钟（至 {exp}）      │")
+    print(f"│   单次有效 · 最多输错 {max_try} 次自动作废  │")
+    print("└────────────────────────────────────┘")
+    print("在手机「声记」→ 设置 → 输入上面 4 位数字点「一键配对」即可。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
