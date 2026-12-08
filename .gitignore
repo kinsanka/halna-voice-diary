@@ -30,3 +30,4 @@ android/.idea/
 Thumbs.db
 *.swp
 *.bak*
+android/.kotlin/
