@@ -326,10 +326,10 @@ class RecordingRepository(context: Context) {
                 "len=${item.transcript.length}, serverId=${remote.serverId}"
             )
         } catch (e: Exception) {
-            AppDebugLog.e("DICTATION", "语音输入文字上传失败", e, "clientId=$clientId")
+            AppDebugLog.e("DICTATION", "语音输入文字上传失败（已保留本地待重试）", e, "clientId=$clientId")
             db.upsert(
                 item.copy(
-                    status = RecordingEntry.STATUS_FAILED,
+                    status = RecordingEntry.STATUS_LOCAL_PENDING,
                     errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "上传失败，稍后自动重试"}"
                 )
             )
@@ -347,16 +347,24 @@ class RecordingRepository(context: Context) {
         if (_isSyncing.value) return
         _isSyncing.value = true
         try {
-            // Run health, coach overview, and location/health telemetry concurrently
-            // so the recordings timeline NEVER waits behind /health or GPS fix.
-            scope.launch { refreshHealth() }
+            // Stagger non-urgent background calls slightly so strict reverse-proxy CC limiters
+            // don't see 5 simultaneous requests in the same millisecond on app open.
+            scope.launch {
+                delay(250L)
+                refreshHealth()
+            }
             if (!prefs.isServerConfigured()) {
                 reloadFromDb()
                 return
             }
-            scope.launch { refreshCoachOverview() }
             scope.launch {
+                delay(500L)
+                refreshCoachOverview()
+            }
+            scope.launch {
+                delay(950L)
                 syncUsageSnapshotInternal()
+                delay(400L)
                 syncLifeTelemetryInternal()
             }
 

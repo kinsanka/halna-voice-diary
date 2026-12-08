@@ -585,6 +585,32 @@ def test_consecutive_voice_input_texts_merge_between_audio_with_zero_llm(tmp_pat
         assert d4["id"] != d1["id"]
         assert len(d4["segments"]) == 1
 
+        # Also verify WAF-friendly Base64 JSON envelope (X-VD-Body-Enc: aes-256-gcm-b64)
+        from base64 import b64encode
+        b64_cipher = b64encode(
+            enc.seal(enc.wire, json.dumps({
+                "client_id": "dict-m5",
+                "started_at": "2026-12-08T18:28:00+08:00",
+                "ended_at": "2026-12-08T18:28:03+08:00",
+                "text": "用纯 ASCII JSON Base64 绕过 WAF 二进制误报",
+                "source_app": "微信",
+            }, ensure_ascii=False).encode("utf-8"))
+        ).decode("ascii")
+        r5 = client.post(
+            "/api/v1/recordings/text",
+            json={"enc": b64_cipher},
+            headers={
+                "Authorization": f"Bearer {settings.token}",
+                "X-VD-Accept-Enc": ALGORITHM,
+                "X-VD-Body-Enc": f"{ALGORITHM}-b64",
+            },
+        )
+        assert r5.status_code == 200
+        d5 = json.loads(enc.open(enc.wire, r5.content))
+        assert d5["id"] == d4["id"]
+        assert len(d5["segments"]) == 2
+        assert "绕过 WAF" in d5["transcript"]
+
 
 
 

@@ -315,25 +315,48 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
             raise HTTPException(404, "Recording not found")
         return row
 
-    @recordings.post("/text")
-    async def upload_text_dictation(request: Request):
+    async def read_encrypted_json_body(
+        request: Request,
+        max_bytes: int = 256 * 1024,
+        *,
+        allow_empty: bool = False,
+        label: str = "payload",
+    ) -> dict | None:
         raw = await request.body()
-        if len(raw) > 256 * 1024:
-            raise HTTPException(413, "Text payload too large")
-        body_enc = request.headers.get("x-vd-body-enc", "")
+        if not raw and allow_empty:
+            return None
+        if len(raw) > max_bytes:
+            raise HTTPException(413, f"{label.capitalize()} too large")
+        body_enc = request.headers.get("x-vd-body-enc", "").strip().lower()
         if body_enc == ALGORITHM:
             try:
                 raw = encryption.open(encryption.wire, raw)
             except (InvalidTag, ValueError):
-                raise HTTPException(400, "Invalid encrypted text payload") from None
+                raise HTTPException(400, f"Invalid encrypted {label}") from None
+        elif body_enc == f"{ALGORITHM}-b64":
+            # WAF-friendly ASCII JSON envelope: {"enc": "<standard-base64-ciphertext>"}
+            try:
+                envelope = json.loads(raw.decode("utf-8"))
+                if not isinstance(envelope, dict) or not isinstance(envelope.get("enc"), str):
+                    raise ValueError
+                cipher = b64decode(envelope["enc"], validate=True)
+                raw = encryption.open(encryption.wire, cipher)
+            except (InvalidTag, ValueError, UnicodeDecodeError):
+                raise HTTPException(400, f"Invalid encrypted {label}") from None
         elif body_enc or settings.require_encryption:
-            raise HTTPException(415, "Send X-VD-Body-Enc: aes-256-gcm")
+            raise HTTPException(415, "Send X-VD-Body-Enc: aes-256-gcm or aes-256-gcm-b64")
         try:
             payload = json.loads(raw.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError
         except (ValueError, UnicodeDecodeError):
-            raise HTTPException(422, "Invalid JSON text payload") from None
+            raise HTTPException(422, f"Invalid JSON {label}") from None
+        return payload
+
+    @recordings.post("/text")
+    async def upload_text_dictation(request: Request):
+        payload = await read_encrypted_json_body(request, max_bytes=384 * 1024, label="text payload")
+        assert payload is not None
 
         text = str(payload.get("text") or "").strip()
         if not text or len(text) > 16000:
@@ -425,23 +448,8 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
 
     @coach.post("/usage")
     async def upload_usage(request: Request):
-        raw = await request.body()
-        if len(raw) > 256 * 1024:
-            raise HTTPException(413, "Usage payload too large")
-        body_enc = request.headers.get("x-vd-body-enc", "")
-        if body_enc == ALGORITHM:
-            try:
-                raw = encryption.open(encryption.wire, raw)
-            except (InvalidTag, ValueError):
-                raise HTTPException(400, "Invalid encrypted usage payload") from None
-        elif body_enc or settings.require_encryption:
-            raise HTTPException(415, "Send X-VD-Body-Enc: aes-256-gcm")
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError
-        except (ValueError, UnicodeDecodeError):
-            raise HTTPException(422, "Invalid JSON usage payload") from None
+        payload = await read_encrypted_json_body(request, max_bytes=384 * 1024, label="usage payload")
+        assert payload is not None
         saved = await run_in_threadpool(store.save_usage_snapshot, payload)
         try:
             await run_in_threadpool(request.app.state.worker.diary.sync_tasks_board, store.coach_overview())
@@ -482,23 +490,10 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
 
     @coach.post("/clarifications/{clarification_id}/resolve")
     async def resolve_clarification(request: Request, clarification_id: str):
-        raw = await request.body()
-        answer = None
-        if raw:
-            if len(raw) > 16 * 1024:
-                raise HTTPException(413, "Answer payload too large")
-            body_enc = request.headers.get("x-vd-body-enc", "")
-            if body_enc == ALGORITHM:
-                try:
-                    raw = encryption.open(encryption.wire, raw)
-                except (InvalidTag, ValueError):
-                    raise HTTPException(400, "Invalid encrypted payload") from None
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                if isinstance(payload, dict) and isinstance(payload.get("answer"), str):
-                    answer = payload["answer"]
-            except (ValueError, UnicodeDecodeError):
-                raise HTTPException(422, "Invalid JSON payload") from None
+        payload = await read_encrypted_json_body(
+            request, max_bytes=24 * 1024, allow_empty=True, label="answer payload"
+        )
+        answer = payload.get("answer") if isinstance(payload, dict) and isinstance(payload.get("answer"), str) else None
         updated = store.resolve_clarification(clarification_id, answer=answer)
         if updated is None:
             raise HTTPException(404, "Clarification not found")
@@ -539,24 +534,9 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
 
     life_router = APIRouter(prefix="/api/v1/life", dependencies=[Depends(authorize)])
 
-    async def read_encrypted_json(request: Request, max_bytes: int = 256 * 1024) -> dict:
-        raw = await request.body()
-        if len(raw) > max_bytes:
-            raise HTTPException(413, "Payload too large")
-        body_enc = request.headers.get("x-vd-body-enc", "")
-        if body_enc == ALGORITHM:
-            try:
-                raw = encryption.open(encryption.wire, raw)
-            except (InvalidTag, ValueError):
-                raise HTTPException(400, "Invalid encrypted payload") from None
-        elif body_enc or settings.require_encryption:
-            raise HTTPException(415, "Send X-VD-Body-Enc: aes-256-gcm")
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError
-        except (ValueError, UnicodeDecodeError):
-            raise HTTPException(422, "Invalid JSON payload") from None
+    async def read_encrypted_json(request: Request, max_bytes: int = 384 * 1024) -> dict:
+        payload = await read_encrypted_json_body(request, max_bytes=max_bytes, label="payload")
+        assert payload is not None
         return payload
 
     @life_router.get("/overview")

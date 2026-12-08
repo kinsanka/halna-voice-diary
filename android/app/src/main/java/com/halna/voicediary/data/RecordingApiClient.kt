@@ -1,8 +1,11 @@
 package com.halna.voicediary.data
 
+import android.util.Base64
+import com.halna.voicediary.BuildConfig
 import com.halna.voicediary.security.SecurePrefs
 import com.halna.voicediary.security.TransportCrypto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -28,7 +31,9 @@ class ApiClient(private val prefs: SecurePrefs) {
 
     private fun baseBuilder(path: String, needAuth: Boolean = true): Request.Builder {
         val url = "${prefs.serverUrl.trimEnd('/')}$path"
-        val builder = Request.Builder().url(url)
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", "HalnaVoiceDiary/${BuildConfig.VERSION_NAME} (Android)")
         if (needAuth && prefs.bearerToken.isNotBlank()) {
             builder.header("Authorization", "Bearer ${prefs.bearerToken}")
         }
@@ -36,6 +41,72 @@ class ApiClient(private val prefs: SecurePrefs) {
             builder.header("X-VD-Accept-Enc", "aes-256-gcm")
         }
         return builder
+    }
+
+    /**
+     * Wraps AES-256-GCM ciphertext in a pure ASCII JSON envelope (`{"enc":"<b64>"}`) with
+     * `X-VD-Body-Enc: aes-256-gcm-b64` so reverse-proxy WAFs never false-positive on raw
+     * high-entropy binary POST payloads.
+     */
+    private fun attachEncryptedJsonBody(reqBuilder: Request.Builder, plainBytes: ByteArray) {
+        val encKey = activeEncKey()
+        if (encKey != null) {
+            val cipher = TransportCrypto.encrypt(plainBytes, encKey)
+            val b64 = Base64.encodeToString(cipher, Base64.NO_WRAP)
+            val envelopeBytes = JSONObject().apply { put("enc", b64) }
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            reqBuilder.header("X-VD-Body-Enc", "aes-256-gcm-b64")
+            reqBuilder.post(envelopeBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        } else {
+            reqBuilder.post(plainBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        }
+    }
+
+    private fun formatHttpError(action: String, resp: okhttp3.Response, decodedBody: String): String {
+        val server = resp.header("Server")?.take(48)
+        val cfRay = resp.header("CF-Ray")?.take(32)
+        val ct = resp.header("Content-Type")?.substringBefore(';')?.trim()
+        val snippet = decodedBody
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(180)
+        val meta = listOfNotNull(
+            server?.let { "server=$it" },
+            cfRay?.let { "cf-ray=$it" },
+            ct?.let { "type=$it" }
+        ).joinToString(", ")
+        return buildString {
+            append("$action (${resp.code})")
+            if (meta.isNotEmpty()) append(" [$meta]")
+            if (snippet.isNotEmpty()) append(": $snippet")
+        }
+    }
+
+    private suspend fun <T> withTransientRetry(
+        maxAttempts: Int = 2,
+        backoffMs: Long = 1800L,
+        block: () -> T
+    ): T {
+        var lastError: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                return block()
+            } catch (e: Exception) {
+                lastError = e
+                val msg = e.message.orEmpty()
+                val retryable = e is java.io.IOException ||
+                    msg.contains("(403)") ||
+                    msg.contains("(429)") ||
+                    msg.contains("(502)") ||
+                    msg.contains("(503)") ||
+                    msg.contains("(504)")
+                if (!retryable || attempt >= maxAttempts) throw e
+                delay(backoffMs * attempt)
+            }
+        }
+        throw lastError ?: IllegalStateException("请求失败")
     }
 
     private fun decodeResponseBytes(resp: okhttp3.Response): ByteArray {
@@ -73,47 +144,49 @@ class ApiClient(private val prefs: SecurePrefs) {
 
     suspend fun uploadRecording(entry: RecordingEntry, plainAudioBytes: ByteArray): RecordingEntry =
         withContext(Dispatchers.IO) {
-            val encKey = activeEncKey()
-            val payloadBytes: ByteArray
-            val filename: String
-            val mediaType: String
-            if (encKey != null) {
-                payloadBytes = TransportCrypto.encrypt(
-                    plainAudioBytes,
-                    encKey,
-                    aad = entry.clientId.toByteArray(Charsets.UTF_8)
-                )
-                filename = "${entry.clientId}.m4a.enc"
-                mediaType = "application/octet-stream"
-            } else {
-                payloadBytes = plainAudioBytes
-                filename = "${entry.clientId}.m4a"
-                mediaType = "audio/mp4"
-            }
-
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("audio", filename, payloadBytes.toRequestBody(mediaType.toMediaType()))
-                .addFormDataPart("client_id", entry.clientId)
-                .addFormDataPart("started_at", entry.startedAt)
-                .addFormDataPart("ended_at", entry.endedAt)
-                .addFormDataPart("duration_ms", entry.durationMs.toString())
-                .build()
-
-            val reqBuilder = baseBuilder("/api/v1/recordings")
-                .post(body)
-            if (encKey != null) {
-                reqBuilder.header("X-VD-Audio-Enc", "aes-256-gcm")
-                reqBuilder.header("X-VD-Audio-Mime", "audio/mp4")
-            }
-
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val bytes = decodeResponseBytes(resp)
-                val text = String(bytes, Charsets.UTF_8)
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("上传失败 (${resp.code}): ${text.take(180)}")
+            withTransientRetry(maxAttempts = 2, backoffMs = 2000L) {
+                val encKey = activeEncKey()
+                val payloadBytes: ByteArray
+                val filename: String
+                val mediaType: String
+                if (encKey != null) {
+                    payloadBytes = TransportCrypto.encrypt(
+                        plainAudioBytes,
+                        encKey,
+                        aad = entry.clientId.toByteArray(Charsets.UTF_8)
+                    )
+                    filename = "${entry.clientId}.m4a.enc"
+                    mediaType = "application/octet-stream"
+                } else {
+                    payloadBytes = plainAudioBytes
+                    filename = "${entry.clientId}.m4a"
+                    mediaType = "audio/mp4"
                 }
-                parseRecordingItem(JSONObject(text), fallbackLocalPath = entry.localEncPath, fallbackCreated = entry.createdAtMs)
+
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("audio", filename, payloadBytes.toRequestBody(mediaType.toMediaType()))
+                    .addFormDataPart("client_id", entry.clientId)
+                    .addFormDataPart("started_at", entry.startedAt)
+                    .addFormDataPart("ended_at", entry.endedAt)
+                    .addFormDataPart("duration_ms", entry.durationMs.toString())
+                    .build()
+
+                val reqBuilder = baseBuilder("/api/v1/recordings")
+                    .post(body)
+                if (encKey != null) {
+                    reqBuilder.header("X-VD-Audio-Enc", "aes-256-gcm")
+                    reqBuilder.header("X-VD-Audio-Mime", "audio/mp4")
+                }
+
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val bytes = decodeResponseBytes(resp)
+                    val text = String(bytes, Charsets.UTF_8)
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException(formatHttpError("上传录音失败", resp, text))
+                    }
+                    parseRecordingItem(JSONObject(text), fallbackLocalPath = entry.localEncPath, fallbackCreated = entry.createdAtMs)
+                }
             }
         }
 
@@ -228,22 +301,17 @@ class ApiClient(private val prefs: SecurePrefs) {
             put("source_kind", "voice_input")
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val encKey = activeEncKey()
-        val reqBuilder = baseBuilder("/api/v1/recordings/text")
-        if (encKey != null) {
-            val cipher = TransportCrypto.encrypt(plainBytes, encKey)
-            reqBuilder.header("X-VD-Body-Enc", "aes-256-gcm")
-            reqBuilder.post(cipher.toRequestBody("application/octet-stream".toMediaType()))
-        } else {
-            reqBuilder.post(plainBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        }
+        withTransientRetry(maxAttempts = 2, backoffMs = 1800L) {
+            val reqBuilder = baseBuilder("/api/v1/recordings/text")
+            attachEncryptedJsonBody(reqBuilder, plainBytes)
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            val respText = String(decodeResponseBytes(resp), Charsets.UTF_8)
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("上传语音输入文字失败 (${resp.code})")
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val respText = String(decodeResponseBytes(resp), Charsets.UTF_8)
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(formatHttpError("上传语音输入文字失败", resp, respText))
+                }
+                parseRecordingItem(JSONObject(respText))
             }
-            parseRecordingItem(JSONObject(respText))
         }
     }
 
@@ -360,20 +428,13 @@ class ApiClient(private val prefs: SecurePrefs) {
         }
 
         val plainBytes = root.toString().toByteArray(Charsets.UTF_8)
-        val encKey = activeEncKey()
         val reqBuilder = baseBuilder("/api/v1/life/telemetry")
-        if (encKey != null) {
-            val cipher = TransportCrypto.encrypt(plainBytes, encKey)
-            reqBuilder.header("X-VD-Body-Enc", "aes-256-gcm")
-            reqBuilder.post(cipher.toRequestBody("application/octet-stream".toMediaType()))
-        } else {
-            reqBuilder.post(plainBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        }
+        attachEncryptedJsonBody(reqBuilder, plainBytes)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val text = String(decodeResponseBytes(resp), Charsets.UTF_8)
             if (!resp.isSuccessful) {
-                throw IllegalStateException("上传位置与健康失败 (${resp.code})")
+                throw IllegalStateException(formatHttpError("上传位置与健康失败", resp, text))
             }
             parseLifeOverview(JSONObject(text))
         }
@@ -396,20 +457,13 @@ class ApiClient(private val prefs: SecurePrefs) {
             if (address.isNotBlank()) put("address", address)
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val encKey = activeEncKey()
         val reqBuilder = baseBuilder("/api/v1/life/places")
-        if (encKey != null) {
-            val cipher = TransportCrypto.encrypt(plainBytes, encKey)
-            reqBuilder.header("X-VD-Body-Enc", "aes-256-gcm")
-            reqBuilder.post(cipher.toRequestBody("application/octet-stream".toMediaType()))
-        } else {
-            reqBuilder.post(plainBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        }
+        attachEncryptedJsonBody(reqBuilder, plainBytes)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val text = String(decodeResponseBytes(resp), Charsets.UTF_8)
             if (!resp.isSuccessful) {
-                throw IllegalStateException("保存地点失败 (${resp.code})")
+                throw IllegalStateException(formatHttpError("保存地点失败", resp, text))
             }
             parseLifeOverview(JSONObject(text))
         }
@@ -601,20 +655,13 @@ class ApiClient(private val prefs: SecurePrefs) {
             put("apps", appsArr)
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val encKey = activeEncKey()
         val reqBuilder = baseBuilder("/api/v1/coach/usage")
-        if (encKey != null) {
-            val cipher = TransportCrypto.encrypt(plainBytes, encKey)
-            reqBuilder.header("X-VD-Body-Enc", "aes-256-gcm")
-            reqBuilder.post(cipher.toRequestBody("application/octet-stream".toMediaType()))
-        } else {
-            reqBuilder.post(plainBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        }
+        attachEncryptedJsonBody(reqBuilder, plainBytes)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             val text = String(decodeResponseBytes(resp), Charsets.UTF_8)
             if (!resp.isSuccessful) {
-                throw IllegalStateException("上传使用时长失败 (${resp.code})")
+                throw IllegalStateException(formatHttpError("上传使用时长失败", resp, text))
             }
             parseUsageSnapshot(JSONObject(text))
         }

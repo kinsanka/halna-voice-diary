@@ -44,7 +44,7 @@ object ErrorTranslator {
                 low.contains("密钥") && low.contains("失败") ->
                 "加密密钥校验未通过，请到「设置」里用 4 位配对码重新配对。"
             low.contains("403") ->
-                "当前没有访问权限，请检查配对状态或服务器权限设置。"
+                "请求被中转网关或防火墙临时拦截，内容已保留在本地并会在联网同步时自动补传（如反复出现请把 /api/v1/ 加入反代或 WAF 白名单）。"
 
             // Network connectivity & timeouts
             low.contains("unable to resolve host") || low.contains("unknownhost") ->
