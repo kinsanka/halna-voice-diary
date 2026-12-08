@@ -51,6 +51,112 @@ object UsageStatsCollector {
         runCatching { context.startActivity(intent) }
     }
 
+    internal data class RawUsageEvent(
+        val packageName: String,
+        val className: String,
+        val eventType: Int,
+        val timeStamp: Long
+    )
+
+    internal data class ComputedAppUsage(
+        val packageName: String,
+        val totalMs: Long,
+        val recentMs: Long,
+        val lastUsedMs: Long
+    )
+
+    /**
+     * Pure event-stream aggregator keyed by `(packageName, className)` so SplashActivity's
+     * delayed `ACTIVITY_STOPPED` NEVER wipes out `MainActivity`'s active foreground session,
+     * with interval union merging per package to avoid double-counting during transitions.
+     */
+    internal fun aggregateEvents(
+        events: List<RawUsageEvent>,
+        startOfDayMs: Long,
+        nowMs: Long,
+        recentCutoffMs: Long
+    ): List<ComputedAppUsage> {
+        val activeByKey = HashMap<String, Pair<String, Long>>() // "pkg#cls" -> (pkg, startTs)
+        val intervalsByPkg = HashMap<String, MutableList<Pair<Long, Long>>>()
+
+        fun recordInterval(pkg: String, startMs: Long, endMs: Long) {
+            if (endMs <= startMs) return
+            val clampedStart = maxOf(startMs, startOfDayMs)
+            val clampedEnd = minOf(endMs, nowMs)
+            if (clampedEnd <= clampedStart) return
+            // Guard against corrupt system clock jumps > 12h in a single continuous session
+            if (clampedEnd - clampedStart > 12 * 3600_000L) return
+            intervalsByPkg.getOrPut(pkg) { mutableListOf() }.add(clampedStart to clampedEnd)
+        }
+
+        for (ev in events) {
+            val pkg = ev.packageName
+            if (pkg.isBlank()) continue
+            val ts = ev.timeStamp
+            val key = "$pkg#${ev.className}"
+            when (ev.eventType) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> {
+                    activeByKey[key] = pkg to ts
+                }
+                UsageEvents.Event.ACTIVITY_PAUSED,
+                UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    val active = activeByKey.remove(key)
+                    if (active != null) {
+                        recordInterval(active.first, active.second, ts)
+                    }
+                }
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE,
+                UsageEvents.Event.KEYGUARD_SHOWN,
+                UsageEvents.Event.DEVICE_SHUTDOWN -> {
+                    val entries = activeByKey.values.toList()
+                    activeByKey.clear()
+                    for ((p, start) in entries) {
+                        recordInterval(p, start, ts)
+                    }
+                }
+            }
+        }
+        // Flush any currently foregrounded activity up to nowMs
+        for ((p, start) in activeByKey.values) {
+            recordInterval(p, start, nowMs)
+        }
+
+        // Merge overlapping intervals per package (handles split-screen & Activity A->B overlaps)
+        val result = ArrayList<ComputedAppUsage>(intervalsByPkg.size)
+        for ((pkg, rawList) in intervalsByPkg) {
+            if (rawList.isEmpty()) continue
+            rawList.sortBy { it.first }
+            var totalMs = 0L
+            var recentMs = 0L
+            var lastUsedMs = 0L
+            var curStart = rawList[0].first
+            var curEnd = rawList[0].second
+
+            fun flushMerged(s: Long, e: Long) {
+                totalMs += (e - s)
+                if (e > lastUsedMs) lastUsedMs = e
+                val rStart = maxOf(s, recentCutoffMs)
+                if (e > rStart) {
+                    recentMs += (e - rStart)
+                }
+            }
+
+            for (i in 1 until rawList.size) {
+                val (s, e) = rawList[i]
+                if (s <= curEnd) {
+                    if (e > curEnd) curEnd = e
+                } else {
+                    flushMerged(curStart, curEnd)
+                    curStart = s
+                    curEnd = e
+                }
+            }
+            flushMerged(curStart, curEnd)
+            result.add(ComputedAppUsage(pkg, totalMs, recentMs, lastUsedMs))
+        }
+        return result
+    }
+
     fun collectToday(context: Context, recentWindowMin: Int = 30): UsageSnapshot? {
         if (!hasPermission(context)) return null
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
@@ -60,60 +166,25 @@ object UsageStatsCollector {
         val startOfDayMs = today.atStartOfDay(SHANGHAI).toInstant().toEpochMilli()
         val recentCutoffMs = nowMs - recentWindowMin * 60_000L
 
-        val events = runCatching { usm.queryEvents(startOfDayMs, nowMs) }.getOrNull() ?: return null
+        // Query 2h before midnight so apps already open across 00:00 are clamped & counted cleanly
+        val queryStartMs = startOfDayMs - 2 * 3600_000L
+        val events = runCatching { usm.queryEvents(queryStartMs, nowMs) }.getOrNull() ?: return null
         val event = UsageEvents.Event()
-
-        val activeSince = HashMap<String, Long>()
-        val totalMsByPkg = HashMap<String, Long>()
-        val recentMsByPkg = HashMap<String, Long>()
-        val lastUsedByPkg = HashMap<String, Long>()
-
-        fun addInterval(pkg: String, startMs: Long, endMs: Long) {
-            if (endMs <= startMs) return
-            val clampedStart = maxOf(startMs, startOfDayMs)
-            val clampedEnd = minOf(endMs, nowMs)
-            if (clampedEnd <= clampedStart) return
-            val dur = clampedEnd - clampedStart
-            // Ignore bogus huge single-session jumps > 6h (e.g. missed background event)
-            if (dur > 6 * 3600_000L) return
-            totalMsByPkg[pkg] = (totalMsByPkg[pkg] ?: 0L) + dur
-            lastUsedByPkg[pkg] = maxOf(lastUsedByPkg[pkg] ?: 0L, clampedEnd)
-
-            val rStart = maxOf(clampedStart, recentCutoffMs)
-            if (clampedEnd > rStart) {
-                recentMsByPkg[pkg] = (recentMsByPkg[pkg] ?: 0L) + (clampedEnd - rStart)
-            }
-        }
-
+        val rawEvents = ArrayList<RawUsageEvent>(512)
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
             val pkg = event.packageName ?: continue
-            val ts = event.timeStamp
-            when (event.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> {
-                    activeSince[pkg] = ts
-                }
-                UsageEvents.Event.ACTIVITY_PAUSED,
-                UsageEvents.Event.ACTIVITY_STOPPED -> {
-                    val start = activeSince.remove(pkg)
-                    if (start != null) {
-                        addInterval(pkg, start, ts)
-                    }
-                }
-                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
-                    // Flush all currently foregrounded apps when screen turns off
-                    val entries = activeSince.entries.toList()
-                    activeSince.clear()
-                    for ((p, start) in entries) {
-                        addInterval(p, start, ts)
-                    }
-                }
-            }
+            rawEvents.add(
+                RawUsageEvent(
+                    packageName = pkg,
+                    className = event.className.orEmpty(),
+                    eventType = event.eventType,
+                    timeStamp = event.timeStamp
+                )
+            )
         }
-        // Flush any currently open foreground app up to nowMs
-        for ((pkg, start) in activeSince) {
-            addInterval(pkg, start, nowMs)
-        }
+
+        val aggregated = aggregateEvents(rawEvents, startOfDayMs, nowMs, recentCutoffMs)
 
         val pm = context.packageManager
         val ignoredPrefixes = listOf(
@@ -123,28 +194,29 @@ object UsageStatsCollector {
             "com.oplus.launcher",
             "com.coloros.launcher",
             "com.oneplus.launcher",
+            "com.miui.home",
+            "com.huawei.android.launcher",
             "com.android.settings.intelligence",
             context.packageName
         )
 
-        val items = totalMsByPkg.entries
-            .filter { (pkg, ms) ->
-                ms >= 60_000L && ignoredPrefixes.none { pkg == it || pkg.startsWith("$it.") }
+        val items = aggregated
+            .filter { entry ->
+                entry.totalMs >= 30_000L &&
+                    ignoredPrefixes.none { entry.packageName == it || entry.packageName.startsWith("$it.") }
             }
-            .map { (pkg, ms) ->
-                val label = resolveLabel(pm, pkg)
-                val recentMs = recentMsByPkg[pkg] ?: 0L
-                val lastTs = lastUsedByPkg[pkg] ?: 0L
+            .map { entry ->
+                val label = resolveLabel(pm, entry.packageName)
                 AppUsageItem(
-                    packageName = pkg,
+                    packageName = entry.packageName,
                     label = label,
-                    totalMinutes = ((ms + 30_000L) / 60_000L).toInt().coerceAtLeast(1),
-                    recentMinutes = ((recentMs + 30_000L) / 60_000L).toInt(),
-                    lastUsedAt = if (lastTs > 0L) ISO_FMT.format(Instant.ofEpochMilli(lastTs)) else ""
+                    totalMinutes = ((entry.totalMs + 30_000L) / 60_000L).toInt().coerceAtLeast(1),
+                    recentMinutes = ((entry.recentMs + 30_000L) / 60_000L).toInt(),
+                    lastUsedAt = if (entry.lastUsedMs > 0L) ISO_FMT.format(Instant.ofEpochMilli(entry.lastUsedMs)) else ""
                 )
             }
             .sortedWith(compareByDescending<AppUsageItem> { it.totalMinutes }.thenByDescending { it.recentMinutes })
-            .take(20)
+            .take(40)
 
         val totalMin = items.sumOf { it.totalMinutes }
         return UsageSnapshot(

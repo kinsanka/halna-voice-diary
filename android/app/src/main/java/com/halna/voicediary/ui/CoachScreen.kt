@@ -33,6 +33,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -219,7 +220,9 @@ private fun UsageSummaryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                usage.apps.take(6).forEach { app ->
+                var showAllApps by remember { mutableStateOf(false) }
+                val visibleApps = if (showAllApps) usage.apps else usage.apps.take(8)
+                visibleApps.forEach { app ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -242,6 +245,18 @@ private fun UsageSummaryCard(
                             text = durText + recentSuffix,
                             style = MaterialTheme.typography.labelMedium,
                             color = if (app.recentMinutes >= 18) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (usage.apps.size > 8) {
+                    TextButton(
+                        onClick = { showAllApps = !showAllApps },
+                        modifier = Modifier.align(Alignment.End),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (showAllApps) "收起" else "展开全部（共 ${usage.apps.size} 个应用）",
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
                 }
