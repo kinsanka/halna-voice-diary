@@ -72,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.halna.voicediary.data.CoachOverview
+import com.halna.voicediary.data.ErrorTranslator
 import com.halna.voicediary.data.HealthStatus
 import com.halna.voicediary.data.LifeOverview
 import com.halna.voicediary.data.RecordingEntry
@@ -217,54 +218,40 @@ fun HomeScreen(
         },
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                // Playback error banner with expandable detail + debug log shortcut
+                // Playback error banner with human-friendly Chinese guidance (raw codes stay in Debug Log)
                 val playErr = playbackState.error
                 if (!playErr.isNullOrBlank()) {
-                    var showErrDetail by remember(playErr) { mutableStateOf(false) }
+                    val friendlyErr = ErrorTranslator.toFriendlyMessage(playErr)
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Text(
-                                        text = playErr,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                TextButton(onClick = { showErrDetail = !showErrDetail }) {
-                                    Text(if (showErrDetail) "收起" else "详情")
-                                }
-                                IconButton(onClick = onClearPlaybackError, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp))
-                                }
-                            }
-                            if (showErrDetail) {
+                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = playbackState.errorDetail ?: playErr,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                                    text = friendlyErr,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                TextButton(onClick = onOpenDebugLog) {
-                                    Text("打开调试日志")
-                                }
+                            }
+                            TextButton(onClick = onOpenDebugLog) {
+                                Text("日志", maxLines = 1, softWrap = false)
+                            }
+                            IconButton(onClick = onClearPlaybackError, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -867,8 +854,9 @@ private fun RecordingHistoryCard(
     onClick: () -> Unit,
     onTogglePlay: () -> Unit
 ) {
-    val isThisPlaying = playbackState.playingClientId == entry.clientId && playbackState.isPlaying
-    val isThisLoading = playbackState.playingClientId == entry.clientId && playbackState.isLoading
+    val hasAudio = entry.fileSizeBytes > 0L || !entry.localEncPath.isNullOrBlank()
+    val isThisPlaying = hasAudio && playbackState.playingClientId == entry.clientId && playbackState.isPlaying
+    val isThisLoading = hasAudio && playbackState.playingClientId == entry.clientId && playbackState.isLoading
 
     ElevatedCard(
         modifier = Modifier
@@ -907,25 +895,27 @@ private fun RecordingHistoryCard(
                     StatusPill(entry)
                 }
 
-                FilledTonalIconButton(
-                    onClick = onTogglePlay,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    when {
-                        isThisLoading -> CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        isThisPlaying -> Icon(
-                            Icons.Rounded.Pause,
-                            contentDescription = "暂停",
-                            modifier = Modifier.size(20.dp)
-                        )
-                        else -> Icon(
-                            Icons.Rounded.PlayArrow,
-                            contentDescription = "播放",
-                            modifier = Modifier.size(20.dp)
-                        )
+                if (hasAudio) {
+                    FilledTonalIconButton(
+                        onClick = onTogglePlay,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        when {
+                            isThisLoading -> CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            isThisPlaying -> Icon(
+                                Icons.Rounded.Pause,
+                                contentDescription = "暂停",
+                                modifier = Modifier.size(20.dp)
+                            )
+                            else -> Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = "播放",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -948,7 +938,7 @@ private fun RecordingHistoryCard(
                 )
             } else if (!entry.errorMessage.isNullOrBlank()) {
                 Text(
-                    text = entry.errorMessage,
+                    text = ErrorTranslator.toFriendlyMessage(entry.errorMessage),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     maxLines = 2,

@@ -316,7 +316,7 @@ fun SettingsSheet(
                                         }.onFailure { err ->
                                             com.halna.voicediary.data.AppDebugLog.e("API", "配对码认证失败", err, "url=$cleanedUrl")
                                             pairStatusOk = false
-                                            pairStatusMsg = "${err.javaClass.simpleName}: ${err.message ?: "配对失败，请检查地址与配对码"}"
+                                            pairStatusMsg = com.halna.voicediary.data.ErrorTranslator.toFriendlyMessage(err.message, err)
                                         }
                                         pairing = false
                                     }
@@ -452,7 +452,7 @@ fun SettingsSheet(
                             text = if (res.ok) {
                                 "连接成功 · 模型 ${res.model.ifBlank { "Captioner" }} · 百炼Key=${if (res.captionerConfigured) "已配置" else "未配置"}"
                             } else {
-                                "连接失败：${res.message}"
+                                com.halna.voicediary.data.ErrorTranslator.toFriendlyMessage(res.message)
                             },
                             style = MaterialTheme.typography.bodySmall
                         )

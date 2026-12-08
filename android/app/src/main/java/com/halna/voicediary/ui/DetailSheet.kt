@@ -49,6 +49,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.halna.voicediary.data.ErrorTranslator
 import com.halna.voicediary.data.RecordingEntry
 import com.halna.voicediary.recording.PlaybackUiState
 
@@ -295,30 +296,16 @@ fun RecordingDetailSheet(
                 }
             }
 
-            // Always show rich expandable error details whenever errorMessage exists or status is FAILED
+            // Show human-friendly error explanation (raw error codes stay exclusively in Debug Log)
             val showErrCard = !entry.errorMessage.isNullOrBlank() ||
                 entry.status == RecordingEntry.STATUS_FAILED ||
                 (isCurrent && !playbackState.error.isNullOrBlank())
             if (showErrCard) {
-                var showFullDiag by remember(entry.clientId, entry.errorMessage, playbackState.error) {
-                    mutableStateOf(false)
-                }
-                val errSummary = listOfNotNull(
+                val rawErr = listOfNotNull(
                     entry.errorMessage?.takeIf { it.isNotBlank() },
                     if (isCurrent) playbackState.error?.takeIf { it.isNotBlank() } else null
-                ).joinToString("\n").ifBlank { "处理失败（状态：${entry.status}）" }
-                val diagText = buildString {
-                    appendLine("状态: ${entry.status}")
-                    appendLine("clientId: ${entry.clientId}")
-                    appendLine("serverId: ${entry.serverId ?: "(尚未上传)"}")
-                    appendLine("音频大小: ${entry.fileSizeBytes} bytes")
-                    appendLine("本地文件: ${if (!entry.localEncPath.isNullOrBlank()) "存在" else "无"}")
-                    appendLine("时间: ${entry.startedAt} ~ ${entry.endedAt}")
-                    appendLine("报错摘要: $errSummary")
-                    if (isCurrent && !playbackState.errorDetail.isNullOrBlank()) {
-                        appendLine("播放详情: ${playbackState.errorDetail}")
-                    }
-                }.trimEnd()
+                ).joinToString("\n")
+                val friendlyErr = ErrorTranslator.toFriendlyMessage(rawErr)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -330,46 +317,14 @@ fun RecordingDetailSheet(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "报错详情",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            TextButton(onClick = { showFullDiag = !showFullDiag }) {
-                                Text(if (showFullDiag) "收起诊断信息" else "展开完整诊断")
-                            }
-                        }
-                        Text(text = errSummary, style = MaterialTheme.typography.bodyMedium)
-                        if (showFullDiag) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f),
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = diagText,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { clipboard.setText(AnnotatedString(diagText)) }
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("复制报错")
-                            }
-                            TextButton(onClick = onOpenDebugLog) {
-                                Text("打开调试日志")
-                            }
+                        Text(
+                            text = "处理提示",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(text = friendlyErr, style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = onOpenDebugLog) {
+                            Text("在临时调试日志中查看错误代码")
                         }
                     }
                 }

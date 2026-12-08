@@ -100,7 +100,13 @@ class DictationCaptureTracker(
                 return flushed
             }
             activePkg = sourcePackage
-            baselineText = beforeText
+            // If a streaming voice IME emitted its first 1-2 word chars milliseconds before the
+            // mic-silenced broadcast arrived, keep the full sentence instead of clipping the prefix.
+            baselineText = if (beforeText.length in 1..2 && beforeText.all { it.isLetterOrDigit() } && afterText.startsWith(beforeText)) {
+                ""
+            } else {
+                beforeText
+            }
             latestText = afterText
             burstStartedMs = nowMs
             lastChangeAtMs = nowMs
