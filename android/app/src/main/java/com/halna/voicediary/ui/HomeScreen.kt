@@ -478,7 +478,7 @@ fun HomeScreen(
                     // 按天折叠视图
                     if (dayGroups.isEmpty()) {
                         item(key = "empty_state") {
-                            EmptyHistoryCard()
+                            EmptyHistoryCard(isSyncing = isSyncing && isServerConfigured)
                         }
                     } else {
                         dayGroups.forEachIndexed { idx, group ->
@@ -888,7 +888,13 @@ private fun RecordingHistoryCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = formatDurationMs(entry.durationMs),
+                        text = if (hasAudio) {
+                            formatDurationMs(entry.durationMs)
+                        } else if (entry.segments.size > 1) {
+                            "${entry.segments.size} 条文字"
+                        } else {
+                            "语音输入"
+                        },
                         style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.outline
                     )
@@ -933,7 +939,7 @@ private fun RecordingHistoryCard(
                     text = entry.transcript,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = if (hasAudio) 3 else 5,
                     overflow = TextOverflow.Ellipsis
                 )
             } else if (!entry.errorMessage.isNullOrBlank()) {
@@ -984,7 +990,7 @@ private fun MetaTag(text: String) {
 }
 
 @Composable
-private fun EmptyHistoryCard() {
+private fun EmptyHistoryCard(isSyncing: Boolean = false) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -999,21 +1005,37 @@ private fun EmptyHistoryCard() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.GraphicEq,
-                contentDescription = null,
-                modifier = Modifier.size(40.dp),
-                tint = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                text = "还没有录音历史",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Text(
-                text = "点开应用即自动开始本地加密录音；说完停顿或点「保存此段」后，会自动通过 Captioner 转写并同步到你的 Obsidian 日记。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (isSyncing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(34.dp),
+                    strokeWidth = 3.dp
+                )
+                Text(
+                    text = "正在同步云端记录…",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "正在从加密后端拉取你的语音日记，马上就好。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    modifier = Modifier.size(40.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "还没有录音历史",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "点开应用即自动开始本地加密录音；说完停顿或点「保存此段」后，会自动通过 Captioner 转写并同步到你的 Obsidian 日记。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

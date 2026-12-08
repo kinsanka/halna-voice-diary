@@ -65,6 +65,34 @@ def paste(document: str, position: int, entry: str) -> str:
     return before + separator + entry.rstrip("\n") + suffix + after
 
 
+def replace_marked_block(document: str, rec_id: str, new_block: str, *, single_line: bool = False) -> str | None:
+    """Replace an existing entry block for rec_id in-place so merged dictation windows update
+    cleanly without duplicating Markdown sections."""
+    end_marker = f"<!-- vd:{rec_id} -->"
+    end_pos = document.find(end_marker)
+    if end_pos == -1:
+        return None
+    end_exclusive = end_pos + len(end_marker)
+
+    if single_line:
+        line_start = document.rfind("\n", 0, end_pos)
+        line_start = 0 if line_start == -1 else line_start + 1
+        return document[:line_start] + new_block.rstrip("\n") + document[end_exclusive:]
+
+    start_marker = f"<!-- vd-start:{rec_id} -->"
+    start_pos = document.find(start_marker, 0, end_pos)
+    if start_pos != -1:
+        return document[:start_pos] + new_block.rstrip("\n") + document[end_exclusive:]
+
+    # Backward-compatible fallback for older blocks without vd-start marker
+    heading_pos = document.rfind("\n### ", 0, end_pos)
+    if heading_pos != -1:
+        return document[: heading_pos + 1] + new_block.rstrip("\n") + document[end_exclusive:]
+    if document.startswith("### "):
+        return new_block.rstrip("\n") + document[end_exclusive:]
+    return None
+
+
 def read_document(path: Path) -> tuple[str | None, int]:
     try:
         info = path.lstat()
@@ -89,6 +117,7 @@ class Diary:
         filename = f"{day}.md"
         daily = self.vault / "日志" / f"{started.year:04d}" / f"{started.month:02d}" / filename
         halna = self.vault / "Halna" / "生活记录" / "日常记录" / filename
+        start_marker = f"<!-- vd-start:{recording['id']} -->"
         marker = f"<!-- vd:{recording['id']} -->"
         summary = plain(compact(recording["summary"] or "语音记录"))
         mood, scene = (plain(compact(recording[name] or "未知")) for name in ("mood", "scene"))
@@ -98,6 +127,7 @@ class Diary:
         )
         transcript_lines = "\n".join(plain(line.lstrip()) for line in transcript.splitlines())
         title = (
+            f"{start_marker}\n"
             f"### {started:%H:%M} - {ended:%H:%M} · {summary}\n"
             f"> 情绪：{mood} ｜ 场景：{scene} ｜ 说话人：{speakers}"
         )
@@ -129,6 +159,15 @@ class Diary:
                             updated = paste(document, len(document), bullet)
                         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         atomic_write(path, updated.encode("utf-8"), mode)
+                    elif recording.get("mime_type") == "text/plain":
+                        replaced = replace_marked_block(
+                            document,
+                            recording["id"],
+                            entry if is_daily else bullet,
+                            single_line=not is_daily,
+                        )
+                        if replaced is not None and replaced != document:
+                            atomic_write(path, replaced.encode("utf-8"), mode)
                 except (OSError, UnicodeError, SyncError):
                     continue
                 paths.append(str(path))
@@ -328,6 +367,7 @@ class Diary:
         ended = datetime.fromisoformat(recording["ended_at"]).astimezone(SHANGHAI)
         day = started.date().isoformat()
         staging = self.vault / "Halna" / "生活记录" / "语音暂存" / f"{day}.md"
+        start_marker = f"<!-- vd-start:{recording['id']} -->"
         marker = f"<!-- vd:{recording['id']} -->"
         summary = plain(compact(recording.get("summary") or "语音暂存"))
         mood, scene = (plain(compact(recording.get(name) or "未知")) for name in ("mood", "scene"))
@@ -338,6 +378,7 @@ class Diary:
         )
 
         block_lines = [
+            start_marker,
             f"### {started:%H:%M} - {ended:%H:%M} · {summary}",
             f"> 情绪：{mood} ｜ 场景：{scene}",
         ]
@@ -382,6 +423,10 @@ class Diary:
                     updated = paste(document, len(document), entry)
                     staging.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     atomic_write(staging, updated.encode("utf-8"), mode)
+                elif recording.get("mime_type") == "text/plain":
+                    replaced = replace_marked_block(document, recording["id"], entry, single_line=False)
+                    if replaced is not None and replaced != document:
+                        atomic_write(staging, replaced.encode("utf-8"), mode)
             except (OSError, UnicodeError, SyncError):
                 return [], False
         return [str(staging)], True

@@ -259,6 +259,216 @@ class Store:
                 path.unlink(missing_ok=True)
             raise
 
+    @staticmethod
+    def _dictation_seg_label(started_iso: str, source_app: str) -> str:
+        try:
+            hhmm = datetime.fromisoformat(started_iso).astimezone(SHANGHAI).strftime("%H:%M")
+        except ValueError:
+            hhmm = ""
+        app = (source_app or "").strip()
+        if hhmm and app:
+            return f"{hhmm} · {app}"
+        if hhmm:
+            return f"{hhmm} · 语音输入"
+        return f"语音输入 · {app}" if app else "语音输入"
+
+    @staticmethod
+    def _dictation_scene(apps: list[str]) -> str:
+        unique: list[str] = []
+        for a in apps:
+            cleaned = (a or "").strip()
+            if cleaned and cleaned not in unique:
+                unique.append(cleaned)
+        if not unique:
+            return "语音输入"
+        if len(unique) <= 3:
+            return "语音输入 · " + " / ".join(unique)
+        return f"语音输入 · {' / '.join(unique[:2])} 等{len(unique)}个应用"
+
+    @staticmethod
+    def _dictation_summary(segments: list[dict]) -> str:
+        count = len(segments)
+        if count <= 1:
+            raw = (segments[0].get("text", "") if segments else "").strip()
+            return raw[:36] + ("…" if len(raw) > 36 else "")
+        return f"语音输入合集 · 共 {count} 条"
+
+    @staticmethod
+    def _dictation_transcript(segments: list[dict]) -> str:
+        valid = [s for s in segments if (s.get("text") or "").strip()]
+        if not valid:
+            return ""
+        if len(valid) == 1:
+            return valid[0]["text"].strip()
+        return "\n".join(
+            f"[{s.get('speaker') or '语音输入'}] {s['text'].strip()}"
+            for s in valid
+        )
+
+    def add_or_merge_text_recording(
+        self,
+        metadata: dict,
+        text: str,
+        source_app: str = "",
+        note: str | None = None,
+    ) -> tuple[sqlite3.Row, bool, bool]:
+        """Store voice-input dictation directly with zero LLM calls, merging consecutive
+        text-only entries on the same day into one window whenever no audio recording
+        occurred between them. Returns (row, created, changed)."""
+        cleaned_text = text.strip()
+        cleaned_app = (source_app or "").strip()[:48]
+        client_id = metadata.get("client_id")
+        stamped = now()
+
+        with self.transaction(write=True) as db:
+            # 1) Idempotency: direct client_id match or already merged into a text row today
+            if client_id is not None:
+                existing = db.execute(
+                    "SELECT * FROM recordings WHERE client_id=?", (client_id,)
+                ).fetchone()
+                if existing is not None:
+                    return existing, False, False
+                day_text_rows = db.execute(
+                    "SELECT * FROM recordings WHERE local_date=? AND mime_type='text/plain' ORDER BY started_utc DESC, id DESC LIMIT 30",
+                    (metadata["local_date"],),
+                ).fetchall()
+                for trow in day_text_rows:
+                    pdata = self.private_data(trow)
+                    if client_id in (pdata.get("merged_client_ids") or []):
+                        return trow, False, False
+
+            # 2) Check the immediately preceding recording on the same day (<= started_utc)
+            prev = db.execute(
+                """
+                SELECT * FROM recordings
+                WHERE local_date=? AND started_utc <= ?
+                ORDER BY started_utc DESC, id DESC
+                LIMIT 1
+                """,
+                (metadata["local_date"], metadata["started_utc"]),
+            ).fetchone()
+
+            if prev is not None and prev["mime_type"] == "text/plain" and prev["status"] == "completed":
+                private = self.private_data(prev)
+                segments = list(private.get("segments") or [])
+                prev_apps = list(private.get("merged_apps") or [])
+                if not prev_apps:
+                    prev_scene = str(private.get("scene") or "")
+                    if prev_scene.startswith("语音输入 · "):
+                        prev_apps = [p.strip() for p in prev_scene[len("语音输入 · "):].split("/") if p.strip()]
+                # Normalize legacy single segment label if it only said "自己"
+                if len(segments) == 1 and segments[0].get("speaker") in ("", "自己"):
+                    first_app = prev_apps[0] if prev_apps else ""
+                    segments[0] = {
+                        **segments[0],
+                        "speaker": self._dictation_seg_label(prev["started_at"], first_app),
+                    }
+                if cleaned_app:
+                    prev_apps.append(cleaned_app)
+
+                base_started = datetime.fromisoformat(prev["started_at"]).astimezone(SHANGHAI)
+                new_started = datetime.fromisoformat(metadata["started_at"]).astimezone(SHANGHAI)
+                new_ended = datetime.fromisoformat(metadata["ended_at"]).astimezone(SHANGHAI)
+                prev_ended = datetime.fromisoformat(prev["ended_at"]).astimezone(SHANGHAI)
+                final_ended = max(prev_ended, new_ended)
+                final_duration_ms = max(1000, int((final_ended - base_started).total_seconds() * 1000))
+
+                seg_start = max(0.0, round((new_started - base_started).total_seconds(), 1))
+                seg_end = max(seg_start, round((new_ended - base_started).total_seconds(), 1))
+                segments.append({
+                    "start_sec": seg_start,
+                    "end_sec": seg_end,
+                    "speaker": self._dictation_seg_label(metadata["started_at"], cleaned_app),
+                    "text": cleaned_text,
+                })
+
+                merged_cids = list(private.get("merged_client_ids") or [])
+                if prev["client_id"] and prev["client_id"] not in merged_cids:
+                    merged_cids.append(prev["client_id"])
+                if client_id and client_id not in merged_cids:
+                    merged_cids.append(client_id)
+
+                private.update({
+                    "transcript": self._dictation_transcript(segments),
+                    "summary": self._dictation_summary(segments),
+                    "mood": private.get("mood") or "日常",
+                    "scene": self._dictation_scene(prev_apps),
+                    "speakers": ["自己"],
+                    "segments": segments,
+                    "merged_client_ids": merged_cids,
+                    "merged_apps": prev_apps,
+                })
+                if note:
+                    prev_note = (private.get("note") or "").strip()
+                    private["note"] = f"{prev_note}\n{note}".strip() if prev_note else note
+
+                encrypted_data = self.encryption.seal_storage(
+                    "recording", prev["id"], json_bytes(private)
+                )
+                db.execute(
+                    """
+                    UPDATE recordings
+                    SET ended_at=?, duration_ms=?, private_data=?, sync_pending=1, diary_synced=0, updated_at=?
+                    WHERE id=?
+                    """,
+                    (final_ended.isoformat(), final_duration_ms, encrypted_data, stamped, prev["id"]),
+                )
+                return self.find_in(db, prev["id"]), False, True
+
+            # 3) No preceding text-only window (first entry today or an audio recording occurred in between)
+            recording_id = (
+                f"rec_{datetime.fromisoformat(metadata['started_at']).astimezone(SHANGHAI):%Y%m%d_%H%M%S}"
+                f"_{uuid4().hex[:16]}"
+            )
+            seg_duration = round(max(1000, int(metadata.get("duration_ms") or 1000)) / 1000.0, 1)
+            segments = [{
+                "start_sec": 0.0,
+                "end_sec": seg_duration,
+                "speaker": self._dictation_seg_label(metadata["started_at"], cleaned_app),
+                "text": cleaned_text,
+            }]
+            apps = [cleaned_app] if cleaned_app else []
+            private = {
+                **EMPTY_CAPTION,
+                "transcript": self._dictation_transcript(segments),
+                "summary": self._dictation_summary(segments),
+                "mood": "日常",
+                "scene": self._dictation_scene(apps),
+                "speakers": ["自己"],
+                "segments": segments,
+                "note": note,
+                "merged_client_ids": [client_id] if client_id else [],
+                "merged_apps": apps,
+            }
+            encrypted_data = self.encryption.seal_storage(
+                "recording", recording_id, json_bytes(private)
+            )
+            values = {
+                **metadata,
+                "id": recording_id,
+                "file_size_bytes": 0,
+                "mime_type": "text/plain",
+                "status": "completed",
+                "model": metadata.get("model") or "voice-input-ime",
+                "private_data": encrypted_data,
+                "created_at": stamped,
+                "updated_at": stamped,
+            }
+            db.execute(
+                """
+                INSERT INTO recordings (
+                    id, client_id, started_at, ended_at, started_utc, local_date, duration_ms,
+                    file_size_bytes, mime_type, status, model, private_data, sync_pending, created_at, updated_at
+                ) VALUES (
+                    :id, :client_id, :started_at, :ended_at, :started_utc, :local_date, :duration_ms,
+                    :file_size_bytes, :mime_type, :status, :model, :private_data, 1, :created_at, :updated_at
+                )
+                """,
+                values,
+            )
+            row = self.find_in(db, recording_id)
+        return row, True, True
+
     def add_text_recording(self, metadata: dict, caption: dict, note: str | None = None) -> tuple[sqlite3.Row, bool]:
         """Store a text-only voice-input dictation record directly as completed + sync_pending=1."""
         recording_id = (

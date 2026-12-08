@@ -180,7 +180,7 @@ fun RecordingDetailSheet(
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                 ) {
                     Text(
-                        text = "语音输入法文字补录 · 已自动并入声记与待办分析（无音频文件）",
+                        text = "语音输入原文直存 · 未经 AI 改写，两条语音间的多条文字会自动合并到同一窗口",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -233,7 +233,11 @@ fun RecordingDetailSheet(
             // Transcript section
             if (entry.segments.isNotEmpty()) {
                 Text(
-                    text = "说话人时间轴",
+                    text = if (!hasAudio) {
+                        if (entry.segments.size > 1) "语音输入记录（共 ${entry.segments.size} 条）" else "语音输入原文"
+                    } else {
+                        "说话人时间轴"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -254,16 +258,21 @@ fun RecordingDetailSheet(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = seg.speaker.ifBlank { "说话人" },
+                                        text = seg.speaker.ifBlank { if (hasAudio) "说话人" else "语音输入" },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                    Text(
-                                        text = formatTimer(seg.startSec.toInt()),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = MaterialTheme.colorScheme.outline
-                                    )
+                                    val speakerHasWallClock = !hasAudio &&
+                                        seg.speaker.length >= 5 &&
+                                        seg.speaker[2] == ':'
+                                    if (hasAudio || !speakerHasWallClock) {
+                                        Text(
+                                            text = formatTimer(seg.startSec.toInt()),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.outline
+                                        )
+                                    }
                                 }
                                 Text(
                                     text = seg.text,

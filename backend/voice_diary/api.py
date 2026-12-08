@@ -358,33 +358,6 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
             ended_dt = started_dt
         duration_ms = max(1000, int((ended_dt - started_dt).total_seconds() * 1000))
         source_app = str(payload.get("source_app") or "").strip()[:48]
-        scene = f"语音输入 · {source_app}" if source_app else "语音输入"
-
-        # Optional Stage-2 structured extraction (summary/todos/completed/signals)
-        extracted = await run_in_threadpool(
-            request.app.state.worker.captioner.extract_text_metadata,
-            text,
-            settings.captioner_key(),
-        )
-        summary = (extracted.get("summary") or "").strip() or (text[:48] + ("…" if len(text) > 48 else ""))
-        caption = {
-            "transcript": text,
-            "summary": summary,
-            "mood": "日常",
-            "scene": scene,
-            "speakers": ["自己"],
-            "segments": [{
-                "start_sec": 0.0,
-                "end_sec": round(duration_ms / 1000.0, 1),
-                "speaker": "自己",
-                "text": text,
-            }],
-            "effective_notes": extracted.get("effective_notes", []),
-            "unclear_items": extracted.get("unclear_items", []),
-            "todos": extracted.get("todos", []),
-            "completed": extracted.get("completed", []),
-            "signals": extracted.get("signals", []),
-        }
         metadata = {
             "client_id": client_id,
             "started_at": started_dt.isoformat(),
@@ -394,27 +367,12 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
             "duration_ms": duration_ms,
             "model": "voice-input-ime",
         }
-        row, created = await run_in_threadpool(store.add_text_recording, metadata, caption)
-        if created:
-            try:
-                counts = await run_in_threadpool(
-                    store.apply_voice_extractions,
-                    row["id"],
-                    caption,
-                    local_date=row["local_date"],
-                )
-                if counts.get("clarifications"):
-                    await run_in_threadpool(
-                        request.app.state.worker.diary.sync_clarifications_board,
-                        store.list_open_clarifications(limit=50),
-                    )
-                if any(counts.values()):
-                    await run_in_threadpool(
-                        request.app.state.worker.diary.sync_tasks_board,
-                        store.coach_overview(),
-                    )
-            except Exception:
-                pass
+        # Save voice-input text directly with ZERO LLM calls and merge consecutive
+        # text entries between audio recordings into one single window.
+        row, created, changed = await run_in_threadpool(
+            store.add_or_merge_text_recording, metadata, text, source_app
+        )
+        if changed:
             request.app.state.worker.wake.set()
         return reply(request, store.item(row), status=201 if created else 200)
 

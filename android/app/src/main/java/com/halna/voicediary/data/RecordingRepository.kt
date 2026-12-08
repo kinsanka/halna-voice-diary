@@ -51,8 +51,7 @@ class RecordingRepository(context: Context) {
 
     init {
         scope.launch {
-            reloadFromDb()
-            refreshHealth()
+            reloadFromDbFast()
             syncPendingAndRefresh()
         }
     }
@@ -71,6 +70,16 @@ class RecordingRepository(context: Context) {
 
     suspend fun reloadFromDb() = withContext(Dispatchers.IO) {
         _recordings.value = db.listAll()
+    }
+
+    private suspend fun reloadFromDbFast() = withContext(Dispatchers.IO) {
+        val recent = db.listAll(limit = 40)
+        if (recent.isNotEmpty()) {
+            _recordings.value = recent
+        }
+        if (recent.size >= 40) {
+            _recordings.value = db.listAll(limit = 1000)
+        }
     }
 
     suspend fun refreshHealth(): HealthStatus {
@@ -273,9 +282,6 @@ class RecordingRepository(context: Context) {
         scope.launch {
             db.upsert(entry)
             reloadFromDb()
-            RecordingStateHolder.update {
-                it.copy(sessionSegmentsSaved = it.sessionSegmentsSaved + 1)
-            }
             uploadDictationSingle(entry.clientId, sourceApp, sourcePackage)
         }
     }
@@ -301,9 +307,24 @@ class RecordingRepository(context: Context) {
                 sourceApp = derivedApp,
                 sourcePackage = sourcePackage
             )
-            db.upsert(remote.copy(localEncPath = null, createdAtMs = item.createdAtMs))
+            // If server merged this dictation into an earlier text-only window, drop the temporary local row
+            if (remote.clientId != item.clientId) {
+                db.deleteByClientId(item.clientId)
+            }
+            val existingTarget = db.findByClientId(remote.clientId)
+            db.upsert(
+                remote.copy(
+                    localEncPath = null,
+                    createdAtMs = existingTarget?.createdAtMs ?: remote.createdAtMs
+                )
+            )
             reloadFromDb()
-            AppDebugLog.i("DICTATION", "语音输入文字已同步 (${derivedApp.ifBlank { "输入法" }})", "len=${item.transcript.length}, serverId=${remote.serverId}")
+            AppDebugLog.i(
+                "DICTATION",
+                if (remote.clientId != item.clientId) "语音输入已并入同窗口 (${remote.segments.size} 条)"
+                else "语音输入文字已同步 (${derivedApp.ifBlank { "输入法" }})",
+                "len=${item.transcript.length}, serverId=${remote.serverId}"
+            )
         } catch (e: Exception) {
             AppDebugLog.e("DICTATION", "语音输入文字上传失败", e, "clientId=$clientId")
             db.upsert(
@@ -326,12 +347,59 @@ class RecordingRepository(context: Context) {
         if (_isSyncing.value) return
         _isSyncing.value = true
         try {
-            refreshHealth()
+            // Run health, coach overview, and location/health telemetry concurrently
+            // so the recordings timeline NEVER waits behind /health or GPS fix.
+            scope.launch { refreshHealth() }
             if (!prefs.isServerConfigured()) {
                 reloadFromDb()
                 return
             }
-            // 1) Upload any local pending / failed-upload items (audio or text-only voice dictations)
+            scope.launch { refreshCoachOverview() }
+            scope.launch {
+                syncUsageSnapshotInternal()
+                syncLifeTelemetryInternal()
+            }
+
+            // 1) Fast-path: fetch the newest 50 items first and render IMMEDIATELY in RAM
+            val metaList = db.listMeta()
+            val metaByClient = metaList.associateBy { it.clientId }
+            val metaByServer = metaList.mapNotNull { m -> m.serverId?.let { it to m } }.toMap()
+
+            val firstPage = runCatching { api.listRecordings(limit = 50, offset = 0) }
+                .onFailure { e -> AppDebugLog.w("SYNC", "拉取最新记录失败：${e.message}") }
+                .getOrNull()
+
+            if (!firstPage.isNullOrEmpty()) {
+                val staleClientIds = mutableListOf<String>()
+                val mergedFirst = firstPage.map { remote ->
+                    val byClient = metaByClient[remote.clientId]
+                    val byServer = remote.serverId?.let { metaByServer[it] }
+                    if (byClient == null && byServer != null && byServer.clientId != remote.clientId) {
+                        staleClientIds.add(byServer.clientId)
+                    }
+                    val meta = byClient ?: byServer
+                    remote.copy(
+                        localEncPath = meta?.localEncPath,
+                        createdAtMs = meta?.createdAtMs ?: remote.createdAtMs
+                    )
+                }
+
+                // Emit immediately in memory before SQLite write so fresh installs show data in <300ms
+                val firstClientIds = mergedFirst.mapTo(HashSet()) { it.clientId }
+                val firstServerIds = mergedFirst.mapNotNullTo(HashSet()) { it.serverId }
+                val staleSet = staleClientIds.toHashSet()
+                val keptExisting = _recordings.value.filter { existing ->
+                    existing.clientId !in firstClientIds &&
+                        existing.clientId !in staleSet &&
+                        (existing.serverId == null || existing.serverId !in firstServerIds)
+                }
+                _recordings.value = (mergedFirst + keptExisting)
+                    .sortedWith(compareByDescending<RecordingEntry> { it.startedAt }.thenByDescending { it.createdAtMs })
+
+                db.upsertBatch(mergedFirst, staleClientIds)
+            }
+
+            // 2) Upload any local pending / failed-upload items (audio or text-only voice dictations)
             val localItems = db.listAll()
             for (item in localItems) {
                 val needsUpload = item.status == RecordingEntry.STATUS_LOCAL_PENDING ||
@@ -343,34 +411,42 @@ class RecordingRepository(context: Context) {
                     uploadDictationSingle(item.clientId)
                 }
             }
-            // 2) Pull latest status/transcripts from server (up to 600 items for week/month views)
-            val remoteList = buildList {
-                var offset = 0
+
+            // 3) Pull remaining history pages in background (up to 650 items for week/month views)
+            if (firstPage != null && firstPage.size >= 50) {
+                val refreshedMeta = db.listMeta()
+                val byClient = refreshedMeta.associateBy { it.clientId }
+                val byServer = refreshedMeta.mapNotNull { m -> m.serverId?.let { it to m } }.toMap()
+                val olderBatch = mutableListOf<RecordingEntry>()
+                val olderStale = mutableListOf<String>()
+                var offset = 50
                 val pageSize = 200
                 repeat(3) {
                     val page = runCatching { api.listRecordings(limit = pageSize, offset = offset) }.getOrNull()
                         ?: return@repeat
-                    addAll(page)
-                    if (page.size < pageSize) return@buildList
+                    if (page.isEmpty()) return@repeat
+                    for (remote in page) {
+                        val mc = byClient[remote.clientId]
+                        val ms = remote.serverId?.let { byServer[it] }
+                        if (mc == null && ms != null && ms.clientId != remote.clientId) {
+                            olderStale.add(ms.clientId)
+                        }
+                        val meta = mc ?: ms
+                        olderBatch.add(
+                            remote.copy(
+                                localEncPath = meta?.localEncPath,
+                                createdAtMs = meta?.createdAtMs ?: remote.createdAtMs
+                            )
+                        )
+                    }
+                    if (page.size < pageSize) return@repeat
                     offset += pageSize
                 }
-            }
-            if (remoteList.isNotEmpty()) {
-                for (remote in remoteList) {
-                    val existing = db.findByClientId(remote.clientId)
-                        ?: remote.serverId?.let { db.findByServerId(it) }
-                    val merged = remote.copy(
-                        localEncPath = existing?.localEncPath,
-                        createdAtMs = existing?.createdAtMs ?: remote.createdAtMs
-                    )
-                    db.upsert(merged)
+                if (olderBatch.isNotEmpty() || olderStale.isNotEmpty()) {
+                    db.upsertBatch(olderBatch, olderStale)
+                    reloadFromDb()
                 }
-                reloadFromDb()
             }
-            // 3) Upload today's app usage + location/health telemetry + pull coach & life overviews
-            syncUsageSnapshotInternal()
-            syncLifeTelemetryInternal()
-            refreshCoachOverview()
         } finally {
             _isSyncing.value = false
         }

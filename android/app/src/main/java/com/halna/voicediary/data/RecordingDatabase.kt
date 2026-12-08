@@ -46,29 +46,99 @@ class RecordingDatabase(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
+    data class LocalMeta(
+        val clientId: String,
+        val serverId: String?,
+        val localEncPath: String?,
+        val createdAtMs: Long
+    )
+
+    private fun toContentValues(entry: RecordingEntry): ContentValues = ContentValues().apply {
+        put("client_id", entry.clientId)
+        put("server_id", entry.serverId)
+        put("local_enc_path", entry.localEncPath)
+        put("started_at", entry.startedAt)
+        put("ended_at", entry.endedAt)
+        put("duration_ms", entry.durationMs)
+        put("file_size_bytes", entry.fileSizeBytes)
+        put("status", entry.status)
+        put("enc_transcript", VaultCrypto.encryptString(entry.transcript))
+        put("enc_summary", VaultCrypto.encryptString(entry.summary))
+        put("enc_mood", VaultCrypto.encryptString(entry.mood))
+        put("enc_scene", VaultCrypto.encryptString(entry.scene))
+        put("enc_speakers", VaultCrypto.encryptString(RecordingEntry.stringListToJson(entry.speakers)))
+        put("enc_segments", VaultCrypto.encryptString(RecordingEntry.segmentsToJson(entry.segments)))
+        put("diary_synced", if (entry.diarySynced) 1 else 0)
+        put("enc_diary_paths", VaultCrypto.encryptString(RecordingEntry.stringListToJson(entry.diaryPaths)))
+        put("error_message", entry.errorMessage)
+        put("created_at_ms", entry.createdAtMs)
+    }
+
     @Synchronized
     fun upsert(entry: RecordingEntry) {
-        val cv = ContentValues().apply {
-            put("client_id", entry.clientId)
-            put("server_id", entry.serverId)
-            put("local_enc_path", entry.localEncPath)
-            put("started_at", entry.startedAt)
-            put("ended_at", entry.endedAt)
-            put("duration_ms", entry.durationMs)
-            put("file_size_bytes", entry.fileSizeBytes)
-            put("status", entry.status)
-            put("enc_transcript", VaultCrypto.encryptString(entry.transcript))
-            put("enc_summary", VaultCrypto.encryptString(entry.summary))
-            put("enc_mood", VaultCrypto.encryptString(entry.mood))
-            put("enc_scene", VaultCrypto.encryptString(entry.scene))
-            put("enc_speakers", VaultCrypto.encryptString(RecordingEntry.stringListToJson(entry.speakers)))
-            put("enc_segments", VaultCrypto.encryptString(RecordingEntry.segmentsToJson(entry.segments)))
-            put("diary_synced", if (entry.diarySynced) 1 else 0)
-            put("enc_diary_paths", VaultCrypto.encryptString(RecordingEntry.stringListToJson(entry.diaryPaths)))
-            put("error_message", entry.errorMessage)
-            put("created_at_ms", entry.createdAtMs)
+        writableDatabase.insertWithOnConflict(
+            "recordings",
+            null,
+            toContentValues(entry),
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    /**
+     * Batch-upserts multiple recordings inside a SINGLE SQLite transaction (1 fsync instead of N),
+     * dramatically accelerating cold-start and first-install cloud sync.
+     */
+    @Synchronized
+    fun upsertBatch(entries: List<RecordingEntry>, staleClientIdsToDelete: Collection<String> = emptyList()) {
+        if (entries.isEmpty() && staleClientIdsToDelete.isEmpty()) return
+        val wdb = writableDatabase
+        wdb.beginTransaction()
+        try {
+            for (staleId in staleClientIdsToDelete) {
+                wdb.delete("recordings", "client_id = ?", arrayOf(staleId))
+            }
+            for (entry in entries) {
+                wdb.insertWithOnConflict(
+                    "recordings",
+                    null,
+                    toContentValues(entry),
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
         }
-        writableDatabase.insertWithOnConflict("recordings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Reads ONLY unencrypted metadata columns (0 Keystore decrypt calls) so cloud sync can preserve
+     * localEncPath and createdAtMs in <2ms without decrypting every row in SQLite.
+     */
+    @Synchronized
+    fun listMeta(): List<LocalMeta> {
+        val list = mutableListOf<LocalMeta>()
+        readableDatabase.query(
+            "recordings",
+            arrayOf("client_id", "server_id", "local_enc_path", "created_at_ms"),
+            null,
+            null,
+            null,
+            null,
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    LocalMeta(
+                        clientId = c.getString(0),
+                        serverId = c.getString(1),
+                        localEncPath = c.getString(2),
+                        createdAtMs = c.getLong(3)
+                    )
+                )
+            }
+        }
+        return list
     }
 
     @Synchronized

@@ -465,4 +465,126 @@ def test_four_digit_pairing_flow_and_lockout(tmp_path: Path):
         assert client.post("/api/v1/pair/claim", json={"code": code2}).status_code == 400
 
 
+def test_consecutive_voice_input_texts_merge_between_audio_with_zero_llm(tmp_path: Path, monkeypatch):
+    settings = make_settings(tmp_path)
+    enc = Encryption(settings.key)
+    app = create_app(settings)
+
+    # Guard: LLM text extraction must NEVER be called for voice-input dictation
+    def forbid_llm(*args, **kwargs):
+        raise AssertionError("LLM should not be called for voice-input text")
+
+    headers = {
+        "Authorization": f"Bearer {settings.token}",
+        "X-VD-Accept-Enc": ALGORITHM,
+        "X-VD-Body-Enc": ALGORITHM,
+        "Content-Type": "application/octet-stream",
+    }
+
+    def post_text(client, body):
+        cipher = enc.seal(enc.wire, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        return client.post("/api/v1/recordings/text", content=cipher, headers=headers)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.worker.captioner, "extract_text_metadata", forbid_llm)
+
+        # 1st text -> creates a new card (201)
+        r1 = post_text(client, {
+            "client_id": "dict-m1",
+            "started_at": "2026-12-08T18:22:00+08:00",
+            "ended_at": "2026-12-08T18:22:05+08:00",
+            "text": "上我看到有这个，这个管吗？",
+            "source_app": "ChatGPT",
+        })
+        assert r1.status_code == 201
+        d1 = json.loads(enc.open(enc.wire, r1.content))
+        assert d1["summary"] == "上我看到有这个，这个管吗？"
+        assert len(d1["segments"]) == 1
+
+        # 2nd consecutive text (no audio in between) -> merges into d1 (200, same id & client_id!)
+        r2 = post_text(client, {
+            "client_id": "dict-m2",
+            "started_at": "2026-12-08T18:22:30+08:00",
+            "ended_at": "2026-12-08T18:22:36+08:00",
+            "text": "以说我开个人版是用不到这个模型的，是吧？",
+            "source_app": "ChatGPT",
+        })
+        assert r2.status_code == 200
+        d2 = json.loads(enc.open(enc.wire, r2.content))
+        assert d2["id"] == d1["id"]
+        assert d2["client_id"] == "dict-m1"
+        assert len(d2["segments"]) == 2
+        assert "共 2 条" in d2["summary"]
+        assert "18:22 · ChatGPT" in d2["transcript"]
+
+        # 3rd consecutive text in WeChat -> merges into same card & lists both apps
+        r3 = post_text(client, {
+            "client_id": "dict-m3",
+            "started_at": "2026-12-08T18:24:00+08:00",
+            "ended_at": "2026-12-08T18:24:04+08:00",
+            "text": "一会儿下楼拿个快递",
+            "source_app": "微信",
+        })
+        assert r3.status_code == 200
+        d3 = json.loads(enc.open(enc.wire, r3.content))
+        assert d3["id"] == d1["id"]
+        assert len(d3["segments"]) == 3
+        assert "ChatGPT / 微信" in d3["scene"]
+
+        # Re-posting an already-merged client_id is idempotent (still 3 segments!)
+        r3_dup = post_text(client, {
+            "client_id": "dict-m2",
+            "started_at": "2026-12-08T18:22:30+08:00",
+            "ended_at": "2026-12-08T18:22:36+08:00",
+            "text": "以说我开个人版是用不到这个模型的，是吧？",
+            "source_app": "ChatGPT",
+        })
+        assert r3_dup.status_code == 200
+        d3_dup = json.loads(enc.open(enc.wire, r3_dup.content))
+        assert d3_dup["id"] == d1["id"]
+        assert len(d3_dup["segments"]) == 3
+
+        # Sync staging twice (after merge update) updates in-place with zero duplicate blocks
+        diary = Diary(settings.vault, settings.data_dir / "diary.lock")
+        paths1, ok1 = diary.sync_staging(d1, None)
+        assert ok1
+        paths2, ok2 = diary.sync_staging(d3, None)
+        assert ok2
+        staging_content = Path(paths2[0]).read_text(encoding="utf-8")
+        assert staging_content.count(f"<!-- vd:{d1['id']} -->") == 1
+        assert "一会儿下楼拿个快递" in staging_content
+        assert "共 3 条" in staging_content
+
+        # Now insert an audio recording at 18:25 -> breaks the merge window!
+        app.state.worker.store.add(
+            b"\x00" * 64,
+            {
+                "client_id": "aud-break-1",
+                "started_at": "2026-12-08T18:25:00+08:00",
+                "ended_at": "2026-12-08T18:26:00+08:00",
+                "started_utc": "2026-12-08T10:25:00Z",
+                "local_date": "2026-12-08",
+                "duration_ms": 60000,
+                "mime_type": "audio/mp4",
+                "status": "completed",
+                "model": "qwen-audio-3.1-captioner",
+            },
+            None,
+        )
+
+        # Next voice-input text at 18:27 MUST start a brand new card (201, new id!)
+        r4 = post_text(client, {
+            "client_id": "dict-m4",
+            "started_at": "2026-12-08T18:27:00+08:00",
+            "ended_at": "2026-12-08T18:27:05+08:00",
+            "text": "刚才那段语音录完了，继续打字",
+            "source_app": "微信",
+        })
+        assert r4.status_code == 201
+        d4 = json.loads(enc.open(enc.wire, r4.content))
+        assert d4["id"] != d1["id"]
+        assert len(d4["segments"]) == 1
+
+
+
 
