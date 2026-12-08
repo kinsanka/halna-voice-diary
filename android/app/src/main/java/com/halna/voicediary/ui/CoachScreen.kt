@@ -1,5 +1,6 @@
 package com.halna.voicediary.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,11 +18,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
@@ -42,6 +40,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -120,11 +125,10 @@ fun CoachTabContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Psychology,
-                            contentDescription = null,
-                            modifier = Modifier.size(34.dp),
-                            tint = MaterialTheme.colorScheme.primary
+                        CuteAiBotIcon(
+                            mood = if (selectedSegment == 0) "calm" else "proud",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(44.dp)
                         )
                         Text(
                             text = if (selectedSegment == 0) "暂无待办事项" else "暂无已完成事项",
@@ -276,34 +280,29 @@ private fun HarunaCoachHeroCard(
     onOpenSettings: () -> Unit
 ) {
     val mood = feedback?.mood ?: "calm"
-    val (moodLabel, icon, container, onContainer) = when (mood) {
-        "annoyed" -> QuadMood(
+    val (moodLabel, container, onContainer) = when (mood) {
+        "annoyed" -> Triple(
             "有点生气",
-            Icons.Rounded.LocalFireDepartment,
             MaterialTheme.colorScheme.errorContainer,
             MaterialTheme.colorScheme.onErrorContainer
         )
-        "pouty" -> QuadMood(
+        "pouty" -> Triple(
             "闹别扭中",
-            Icons.Rounded.WarningAmber,
             MaterialTheme.colorScheme.errorContainer,
             MaterialTheme.colorScheme.onErrorContainer
         )
-        "strict", "concerned" -> QuadMood(
+        "strict", "concerned" -> Triple(
             if (mood == "strict") "严格督促中" else "发现异常提醒",
-            Icons.Rounded.Psychology,
             MaterialTheme.colorScheme.secondaryContainer,
             MaterialTheme.colorScheme.onSecondaryContainer
         )
-        "proud" -> QuadMood(
+        "proud" -> Triple(
             "认可进步",
-            Icons.Rounded.CheckCircle,
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer
         )
-        else -> QuadMood(
-            "哈尔娜待命中",
-            Icons.Rounded.Psychology,
+        else -> Triple(
+            "待命中",
             MaterialTheme.colorScheme.surfaceContainerHigh,
             MaterialTheme.colorScheme.onSurface
         )
@@ -333,7 +332,11 @@ private fun HarunaCoachHeroCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+                    CuteAiBotIcon(
+                        mood = mood,
+                        tint = onContainer,
+                        modifier = Modifier.size(26.dp)
+                    )
                     Text(
                         text = "哈尔娜 · $moodLabel",
                         style = MaterialTheme.typography.titleMedium,
@@ -399,7 +402,7 @@ private fun HarunaCoachHeroCard(
             } else {
                 Text(
                     text = if (isServerConfigured) {
-                        "对着声记说出你想做、不想做或刚做完的事——逾期、临近截止或一直拖延，哈尔娜会在飞书和电话里直接督促你。"
+                        "对着声记说出你想做、不想做或刚做完的事——逾期、临近截止或一直拖延，哈尔娜会在 QQ、飞书和电话里直接督促你。"
                     } else {
                         "点此配置同步后端后，即可自动开启语音待办提取与哈尔娜督促。"
                     },
@@ -549,4 +552,167 @@ private fun TinyTag(
     }
 }
 
-private data class QuadMood<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+/**
+ * Cute AI companion icon (rounded mini robot + glowing antenna + expressive eyes + AI sparkle star)
+ * replacing the generic head-with-gear icon. Adapts expression to Haruna's current mood.
+ */
+@Composable
+private fun CuteAiBotIcon(
+    mood: String,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    val blushColor = Color(0xFFFF8FAB)
+    val sparkleColor = Color(0xFFFDE047)
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokeW = (w * 0.068f).coerceAtLeast(1.6f)
+
+        // Top antenna stem + glowing ball
+        val antX = w * 0.46f
+        val antTopY = h * 0.13f
+        val headTop = h * 0.27f
+        drawLine(
+            color = tint,
+            start = Offset(antX, headTop),
+            end = Offset(antX, antTopY + h * 0.04f),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+        drawCircle(
+            color = if (mood == "annoyed" || mood == "pouty") blushColor else tint,
+            radius = w * 0.068f,
+            center = Offset(antX, antTopY)
+        )
+
+        // Side cute ear nubs
+        val headLeft = w * 0.14f
+        val headRight = w * 0.78f
+        val headBottom = h * 0.88f
+        val earMidY = (headTop + headBottom) * 0.52f
+        drawRoundRect(
+            color = tint.copy(alpha = 0.85f),
+            topLeft = Offset(headLeft - w * 0.075f, earMidY - h * 0.09f),
+            size = Size(w * 0.075f, h * 0.18f),
+            cornerRadius = CornerRadius(w * 0.04f, w * 0.04f)
+        )
+        drawRoundRect(
+            color = tint.copy(alpha = 0.85f),
+            topLeft = Offset(headRight, earMidY - h * 0.09f),
+            size = Size(w * 0.075f, h * 0.18f),
+            cornerRadius = CornerRadius(w * 0.04f, w * 0.04f)
+        )
+
+        // Rounded bot head shell (soft translucent fill + crisp outline)
+        val headW = headRight - headLeft
+        val headH = headBottom - headTop
+        val headRadius = CornerRadius(w * 0.22f, w * 0.22f)
+        drawRoundRect(
+            color = tint.copy(alpha = 0.16f),
+            topLeft = Offset(headLeft, headTop),
+            size = Size(headW, headH),
+            cornerRadius = headRadius
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(headLeft, headTop),
+            size = Size(headW, headH),
+            cornerRadius = headRadius,
+            style = Stroke(width = strokeW)
+        )
+
+        // Expressive cute eyes
+        val leftEyeX = headLeft + headW * 0.32f
+        val rightEyeX = headLeft + headW * 0.68f
+        val eyeY = headTop + headH * 0.45f
+        when (mood) {
+            "proud" -> {
+                // Happy ^ ^ crescent eyes
+                val ew = headW * 0.12f
+                val eh = headH * 0.11f
+                for (cx in listOf(leftEyeX, rightEyeX)) {
+                    val p = Path().apply {
+                        moveTo(cx - ew, eyeY + eh * 0.35f)
+                        quadraticTo(cx, eyeY - eh, cx + ew, eyeY + eh * 0.35f)
+                    }
+                    drawPath(p, color = tint, style = Stroke(width = strokeW, cap = StrokeCap.Round))
+                }
+            }
+            "annoyed", "pouty" -> {
+                // Cute focused/pouty eyes
+                drawCircle(color = tint, radius = w * 0.055f, center = Offset(leftEyeX, eyeY + h * 0.02f))
+                drawCircle(color = tint, radius = w * 0.055f, center = Offset(rightEyeX, eyeY + h * 0.02f))
+                drawLine(
+                    color = tint,
+                    start = Offset(leftEyeX - w * 0.06f, eyeY - h * 0.07f),
+                    end = Offset(leftEyeX + w * 0.06f, eyeY - h * 0.03f),
+                    strokeWidth = strokeW * 0.85f,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(rightEyeX + w * 0.06f, eyeY - h * 0.07f),
+                    end = Offset(rightEyeX - w * 0.06f, eyeY - h * 0.03f),
+                    strokeWidth = strokeW * 0.85f,
+                    cap = StrokeCap.Round
+                )
+            }
+            else -> {
+                // Bright cute oval eyes with tiny catchlight
+                val ew = w * 0.095f
+                val eh = h * 0.135f
+                for (cx in listOf(leftEyeX, rightEyeX)) {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(cx - ew / 2f, eyeY - eh / 2f),
+                        size = Size(ew, eh),
+                        cornerRadius = CornerRadius(ew / 2f, ew / 2f)
+                    )
+                }
+            }
+        }
+
+        // Cute rosy cheek blushes
+        val blushY = headTop + headH * 0.64f
+        drawCircle(color = blushColor.copy(alpha = 0.65f), radius = w * 0.048f, center = Offset(headLeft + headW * 0.19f, blushY))
+        drawCircle(color = blushColor.copy(alpha = 0.65f), radius = w * 0.048f, center = Offset(headLeft + headW * 0.81f, blushY))
+
+        // Cute mouth
+        val mouthCx = headLeft + headW * 0.5f
+        val mouthY = headTop + headH * 0.68f
+        if (mood == "annoyed" || mood == "pouty") {
+            drawLine(
+                color = tint,
+                start = Offset(mouthCx - w * 0.055f, mouthY),
+                end = Offset(mouthCx + w * 0.055f, mouthY),
+                strokeWidth = strokeW * 0.85f,
+                cap = StrokeCap.Round
+            )
+        } else {
+            val smile = Path().apply {
+                moveTo(mouthCx - w * 0.075f, mouthY - h * 0.01f)
+                quadraticTo(mouthCx, mouthY + h * 0.075f, mouthCx + w * 0.075f, mouthY - h * 0.01f)
+            }
+            drawPath(smile, color = tint, style = Stroke(width = strokeW * 0.85f, cap = StrokeCap.Round))
+        }
+
+        // Floating 4-point AI sparkle star at top-right
+        val sx = w * 0.86f
+        val sy = h * 0.18f
+        val sr = w * 0.125f
+        val ir = sr * 0.30f
+        val star = Path().apply {
+            moveTo(sx, sy - sr)
+            lineTo(sx + ir, sy - ir)
+            lineTo(sx + sr, sy)
+            lineTo(sx + ir, sy + ir)
+            lineTo(sx, sy + sr)
+            lineTo(sx - ir, sy + ir)
+            lineTo(sx - sr, sy)
+            lineTo(sx - ir, sy - ir)
+            close()
+        }
+        drawPath(star, color = sparkleColor.copy(alpha = 0.92f))
+    }
+}
