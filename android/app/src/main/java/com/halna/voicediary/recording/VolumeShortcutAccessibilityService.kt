@@ -102,10 +102,12 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
         }
         val now = System.currentTimeMillis()
         if (event.action == KeyEvent.ACTION_DOWN) {
+            // Ignore OS auto-repeat events while holding a volume key so timestamps stay accurate
+            if (event.repeatCount > 0) return false
             if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = now
             if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = now
-            if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 350L) {
-                if (now - lastTriggerAt > 1200L) {
+            if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 500L) {
+                if (now - lastTriggerAt > 600L) {
                     lastTriggerAt = now
                     volUpDownAt = 0L
                     volDownDownAt = 0L

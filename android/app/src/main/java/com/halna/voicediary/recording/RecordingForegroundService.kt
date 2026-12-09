@@ -36,6 +36,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 /**
@@ -51,6 +52,7 @@ class RecordingForegroundService : Service() {
 
     private val isRecordingActive = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
+    private val sessionToken = AtomicLong(0L)
 
     @Volatile
     private var manualSplitRequested = false
@@ -170,8 +172,12 @@ class RecordingForegroundService : Service() {
     @SuppressLint("MissingPermission")
     private fun startRecordingFlow(vibrate: Boolean) {
         if (!isRecordingActive.compareAndSet(false, true)) return
+        sessionToken.incrementAndGet()
         isStopping.set(false)
         manualSplitRequested = false
+        // If a previous capture thread is still releasing the mic (usually <30ms), wait briefly
+        runCatching { captureThread?.join(500) }
+        captureThread = null
 
         try {
             val notification = buildNotification("正在本地加密录音 · 无缝衔接 · 停止时自动保留")
@@ -690,33 +696,41 @@ class RecordingForegroundService : Service() {
 
     private fun stopAllAndShutdown(vibrate: Boolean, reason: String) {
         if (!isStopping.compareAndSet(false, true)) return
+        val stoppingToken = sessionToken.get()
         manualSplitRequested = false
         stopAudioRecordHardware()
         val threadToJoin = captureThread
-        captureThread = null
 
         if (vibrate) pulseVibrate(2)
         RecordingStateHolder.resetStopped(reason)
         QuickRecordTileService.requestSync(this)
 
-        // Wait cleanly for capture thread + final M4A encode/encrypt before stopSelf()
+        // Release mic & allow immediate restart right after PCM handoff (~30ms), while still
+        // keeping the process alive until background M4A encode finishes if no new session started.
         Thread({
-            runCatching { threadToJoin?.join(2000) }
+            runCatching { threadToJoin?.join(1500) }
+            if (sessionToken.get() == stoppingToken) {
+                captureThread = null
+                isRecordingActive.set(false)
+                isStopping.set(false)
+            }
             val pendingJob = lastEncodeJob
             if (pendingJob != null) {
                 val deadline = System.currentTimeMillis() + 20_000L
                 while (pendingJob.isActive && System.currentTimeMillis() < deadline) {
+                    if (sessionToken.get() != stoppingToken) return@Thread
                     runCatching { Thread.sleep(40) }
                 }
             }
-            isRecordingActive.set(false)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            } else {
-                @Suppress("DEPRECATION")
-                runCatching { stopForeground(true) }
+            if (sessionToken.get() == stoppingToken && !isRecordingActive.get()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching { stopForeground(true) }
+                }
+                stopSelf()
             }
-            stopSelf()
         }, "vd-shutdown").start()
     }
 
