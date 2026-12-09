@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
                     onOpenDebugLog = { showDebugLog = true },
                     onSelectRecording = { entry -> selectedClientId = entry.clientId },
                     onRetryRecording = { entry -> repo.retryRecording(entry) },
+                    onRetryRecordingsAll = { entries -> repo.retryRecordingsSequentially(entries) },
                     onTogglePlay = { entry -> player.togglePlay(entry) },
                     onTogglePauseResume = { player.togglePauseResume() },
                     onStopPlayback = { player.stop() },

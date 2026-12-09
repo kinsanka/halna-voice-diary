@@ -114,6 +114,8 @@ class Worker:
                     self.diary.sync_tasks_board(self.store.coach_overview())
             except Exception as error:
                 log.error("Voice task extraction failed (%s)", type(error).__name__)
+        # Gentle 2s breather between consecutive DashScope transcriptions to avoid rate-limit bursts
+        self.stop.wait(2.0)
         return True
 
     def sync_one(self) -> bool:

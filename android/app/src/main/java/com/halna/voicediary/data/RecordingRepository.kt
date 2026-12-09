@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -31,6 +33,7 @@ class RecordingRepository(context: Context) {
     val api = ApiClient(prefs)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val encodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val uploadMutex = Mutex()
     private val inFlightTempFiles = Collections.synchronizedSet(mutableSetOf<String>())
     private val isoFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.of("Asia/Shanghai"))
 
@@ -300,9 +303,9 @@ class RecordingRepository(context: Context) {
         clientId: String,
         sourceApp: String = "",
         sourcePackage: String = ""
-    ) {
-        val item = db.findByClientId(clientId) ?: return
-        if (item.transcript.isBlank() || !prefs.isServerConfigured()) return
+    ) = uploadMutex.withLock {
+        val item = db.findByClientId(clientId) ?: return@withLock
+        if (item.serverId != null || item.transcript.isBlank() || !prefs.isServerConfigured()) return@withLock
         try {
             setUploadProgress(item.clientId, 0.25f)
             db.upsert(item.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
@@ -348,6 +351,7 @@ class RecordingRepository(context: Context) {
             reloadFromDb()
         } finally {
             setUploadProgress(item.clientId, null)
+            delay(400L) // gentle spacing between sequential uploads
         }
     }
 
@@ -684,12 +688,13 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    suspend fun uploadSingle(clientId: String) {
-        if (!prefs.isServerConfigured()) return
-        val current = db.findByClientId(clientId) ?: return
-        val path = current.localEncPath ?: return
+    suspend fun uploadSingle(clientId: String) = uploadMutex.withLock {
+        if (!prefs.isServerConfigured()) return@withLock
+        val current = db.findByClientId(clientId) ?: return@withLock
+        if (current.serverId != null) return@withLock
+        val path = current.localEncPath ?: return@withLock
         val encFile = File(path)
-        if (!encFile.exists()) return
+        if (!encFile.exists()) return@withLock
 
         setUploadProgress(clientId, 0.05f)
         db.upsert(current.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
@@ -724,6 +729,7 @@ class RecordingRepository(context: Context) {
             reloadFromDb()
         } finally {
             setUploadProgress(clientId, null)
+            delay(400L) // strictly one-by-one upload pacing to avoid proxy/server rate limits
         }
     }
 
@@ -762,15 +768,30 @@ class RecordingRepository(context: Context) {
 
     fun retryRecording(entry: RecordingEntry) {
         scope.launch {
-            AppDebugLog.i("SYNC", "手动重试记录：${entry.clientId}", "serverId=${entry.serverId}, status=${entry.status}")
-            if (entry.serverId == null) {
-                if (entry.localEncPath.isNullOrBlank() && entry.transcript.isNotBlank()) {
-                    uploadDictationSingle(entry.clientId)
-                } else {
-                    uploadSingle(entry.clientId)
-                }
-            } else if (prefs.isServerConfigured()) {
-                // Immediately show uploading/resubmitting progress bar in UI
+            retryRecordingSequentialInternal(entry)
+        }
+    }
+
+    fun retryRecordingsSequentially(entries: List<RecordingEntry>) {
+        if (entries.isEmpty()) return
+        scope.launch {
+            for (entry in entries) {
+                retryRecordingSequentialInternal(entry)
+            }
+        }
+    }
+
+    private suspend fun retryRecordingSequentialInternal(entry: RecordingEntry) {
+        AppDebugLog.i("SYNC", "顺序重试记录：${entry.clientId}", "serverId=${entry.serverId}, status=${entry.status}")
+        if (entry.serverId == null) {
+            if (entry.localEncPath.isNullOrBlank() && entry.transcript.isNotBlank()) {
+                uploadDictationSingle(entry.clientId)
+            } else {
+                uploadSingle(entry.clientId)
+            }
+        } else if (prefs.isServerConfigured()) {
+            uploadMutex.withLock {
+                // Immediately show uploading/resubmitting progress bar in UI, one at a time
                 setUploadProgress(entry.clientId, 0.25f)
                 db.upsert(entry.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
                 reloadFromDb()
@@ -791,6 +812,7 @@ class RecordingRepository(context: Context) {
                     reloadFromDb()
                 } finally {
                     setUploadProgress(entry.clientId, null)
+                    delay(400L)
                 }
             }
         }

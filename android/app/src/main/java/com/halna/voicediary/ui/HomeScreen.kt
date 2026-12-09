@@ -127,6 +127,7 @@ fun HomeScreen(
     onOpenDebugLog: () -> Unit = {},
     onSelectRecording: (RecordingEntry) -> Unit,
     onRetryRecording: (RecordingEntry) -> Unit = {},
+    onRetryRecordingsAll: (List<RecordingEntry>) -> Unit = { list -> list.forEach(onRetryRecording) },
     onTogglePlay: (RecordingEntry) -> Unit,
     onTogglePauseResume: () -> Unit = {},
     onStopPlayback: () -> Unit = {},
@@ -555,7 +556,7 @@ fun HomeScreen(
                         uploadProgress = uploadProgress,
                         onSelectEntry = onSelectRecording,
                         onRetryEntry = onRetryRecording,
-                        onRetryAll = { entries -> entries.forEach(onRetryRecording) }
+                        onRetryAll = onRetryRecordingsAll
                     )
                 }
             } else when (viewMode) {
