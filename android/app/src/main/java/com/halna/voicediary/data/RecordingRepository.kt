@@ -216,6 +216,7 @@ class RecordingRepository(context: Context) {
         val m4aTemp = File(dir, "$clientId.m4a.tmp")
         val encFile = File(dir, "$clientId.vdenc")
         markTempFileActive(m4aTemp.name)
+        markTempFileActive(encFile.name)
         try {
             PcmToM4aEncoder.encode(
                 pcmFile = pcmFile,
@@ -249,11 +250,13 @@ class RecordingRepository(context: Context) {
                 it.copy(sessionSegmentsSaved = it.sessionSegmentsSaved + 1)
             }
             scope.launch { uploadSingle(entry.clientId) }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppDebugLog.e("REC", "本地录音封装/加密失败：$clientId", e)
             VaultCrypto.shredFile(pcmFile)
             VaultCrypto.shredFile(m4aTemp)
         } finally {
             unmarkTempFileActive(m4aTemp.name)
+            unmarkTempFileActive(encFile.name)
         }
     }
 
@@ -479,7 +482,7 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    private fun pruneUploadedLocalAudio() {
+    private suspend fun pruneUploadedLocalAudio() {
         val metas = db.listMeta()
         val activeLocalPaths = HashSet<String>()
         val clearedClientIds = mutableListOf<String>()
@@ -502,15 +505,57 @@ class RecordingRepository(context: Context) {
         if (clearedClientIds.isNotEmpty()) {
             db.clearLocalEncPaths(clearedClientIds)
         }
-        // Also remove any orphaned .vdenc files not tied to an unsynced recording
+
+        // Self-heal missing localEncPath from vault_audio or auto-clean unrecoverable ghost rows
+        val nowMs = System.currentTimeMillis()
+        var dbChanged = false
+        for (item in db.listAll()) {
+            if (item.serverId != null) continue
+            if (item.status != RecordingEntry.STATUS_LOCAL_PENDING && item.status != RecordingEntry.STATUS_FAILED) {
+                continue
+            }
+            val curPath = item.localEncPath
+            if (curPath.isNullOrBlank() || !File(curPath).exists()) {
+                val fallbackFile = File(vaultAudioDir(), "${item.clientId}.vdenc")
+                if (fallbackFile.exists() && fallbackFile.length() > 0L) {
+                    db.upsert(item.copy(localEncPath = fallbackFile.absolutePath))
+                    activeLocalPaths.add(fallbackFile.absolutePath)
+                    dbChanged = true
+                    AppDebugLog.i("SYNC", "已找回本地加密音频路径：${item.clientId}")
+                } else if (
+                    item.transcript.isBlank() &&
+                    !inFlightTempFiles.contains("${item.clientId}.vdenc") &&
+                    !inFlightTempFiles.contains("${item.clientId}.pcm.tmp") &&
+                    (nowMs - item.createdAtMs) > 2 * 60 * 1000L
+                ) {
+                    db.deleteByClientId(item.clientId)
+                    dbChanged = true
+                    AppDebugLog.w(
+                        "SYNC",
+                        "自动清理本地文件已丢失的僵尸待上传记录：${item.clientId}",
+                        "path=${item.localEncPath}"
+                    )
+                }
+            }
+        }
+
+        // Remove orphaned .vdenc files only after 2-minute grace window and re-checking DB state
         vaultAudioDir().listFiles()?.forEach { f ->
             if (f.name.endsWith(".vdenc") &&
                 !inFlightTempFiles.contains(f.name) &&
-                f.absolutePath !in activeLocalPaths
+                f.absolutePath !in activeLocalPaths &&
+                (nowMs - f.lastModified()) > 2 * 60 * 1000L
             ) {
-                VaultCrypto.shredFile(f)
-                freedFiles += 1
+                val cid = f.name.removeSuffix(".vdenc")
+                val dbRow = db.findByClientId(cid)
+                if (dbRow == null || dbRow.serverId != null) {
+                    VaultCrypto.shredFile(f)
+                    freedFiles += 1
+                }
             }
+        }
+        if (dbChanged) {
+            reloadFromDb()
         }
         if (freedFiles > 0) {
             AppDebugLog.i("STORAGE", "已自动清理手机端已上传音频 ($freedFiles 个文件)")
@@ -792,21 +837,48 @@ class RecordingRepository(context: Context) {
     }
 
     suspend fun uploadSingle(clientId: String) = uploadMutex.withLock {
-        if (!prefs.isServerConfigured()) return@withLock
+        if (!prefs.isServerConfigured()) {
+            AppDebugLog.w("SYNC", "跳过上传：后端未配置 ($clientId)")
+            return@withLock
+        }
         val current = db.findByClientId(clientId) ?: return@withLock
         if (current.serverId != null) return@withLock
-        val path = current.localEncPath ?: return@withLock
-        val encFile = File(path)
-        if (!encFile.exists()) return@withLock
+        val existingPathFile = current.localEncPath?.let { File(it) }?.takeIf { it.exists() }
+        val fallbackFile = File(vaultAudioDir(), "${current.clientId}.vdenc")
+            .takeIf { it.exists() && it.length() > 0L }
+        val encFile = existingPathFile ?: fallbackFile
+        if (encFile == null) {
+            AppDebugLog.w(
+                "SYNC",
+                "无法上传 ${current.clientId}：本地加密音频文件已丢失",
+                "path=${current.localEncPath}, size=${current.fileSizeBytes}"
+            )
+            if (current.transcript.isBlank()) {
+                db.deleteByClientId(current.clientId)
+                reloadFromDb()
+            } else if (!current.localEncPath.isNullOrBlank()) {
+                db.upsert(current.copy(localEncPath = null))
+                reloadFromDb()
+            }
+            return@withLock
+        }
+        val activeEntry = if (existingPathFile == null) {
+            current.copy(localEncPath = encFile.absolutePath).also { repaired ->
+                db.upsert(repaired)
+                AppDebugLog.i("SYNC", "已找回本地加密音频路径：${current.clientId}")
+            }
+        } else {
+            current
+        }
 
         setUploadProgress(clientId, 0.05f)
-        db.upsert(current.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
+        db.upsert(activeEntry.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
         reloadFromDb()
 
         try {
             val plainAudio = VaultCrypto.decryptBytes(encFile.readBytes())
             val uploaded = try {
-                api.uploadRecording(current, plainAudio) { pct ->
+                api.uploadRecording(activeEntry, plainAudio) { pct ->
                     setUploadProgress(clientId, pct)
                 }
             } finally {
@@ -819,8 +891,8 @@ class RecordingRepository(context: Context) {
                 VaultCrypto.shredFile(encFile)
             }
             val merged = uploaded.copy(
-                localEncPath = if (serverConfirmed) null else current.localEncPath,
-                createdAtMs = current.createdAtMs
+                localEncPath = if (serverConfirmed) null else activeEntry.localEncPath,
+                createdAtMs = activeEntry.createdAtMs
             )
             db.upsert(merged)
             reloadFromDb()
@@ -830,9 +902,9 @@ class RecordingRepository(context: Context) {
                 pollUntilSettled(merged.clientId, merged.serverId)
             }
         } catch (e: Exception) {
-            AppDebugLog.e("SYNC", "录音上传失败：${current.clientId}", e, "size=${current.fileSizeBytes}, url=${prefs.serverUrl}")
+            AppDebugLog.e("SYNC", "录音上传失败：${activeEntry.clientId}", e, "size=${activeEntry.fileSizeBytes}, url=${prefs.serverUrl}")
             db.upsert(
-                current.copy(
+                activeEntry.copy(
                     status = RecordingEntry.STATUS_LOCAL_PENDING,
                     errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "上传失败，将在有网时自动重试"}"
                 )
@@ -893,7 +965,12 @@ class RecordingRepository(context: Context) {
     }
 
     private suspend fun retryRecordingSequentialInternal(entry: RecordingEntry) {
-        AppDebugLog.i("SYNC", "顺序重试记录：${entry.clientId}", "serverId=${entry.serverId}, status=${entry.status}")
+        val localExists = entry.localEncPath?.let { File(it).exists() } ?: false
+        AppDebugLog.i(
+            "SYNC",
+            "顺序重试记录：${entry.clientId}",
+            "serverId=${entry.serverId}, status=${entry.status}, localPath=${entry.localEncPath}, exists=$localExists, textLen=${entry.transcript.length}"
+        )
         if (entry.serverId == null) {
             if (entry.localEncPath.isNullOrBlank() && entry.transcript.isNotBlank()) {
                 uploadDictationSingle(entry.clientId)
