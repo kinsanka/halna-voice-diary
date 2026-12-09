@@ -276,6 +276,12 @@ class ApiClient(private val prefs: SecurePrefs) {
         }
     }
 
+    data class AudioChunk(
+        val bytes: ByteArray,
+        val totalSize: Long,
+        val rangeStart: Long
+    )
+
     suspend fun downloadAudio(serverId: String): ByteArray = withContext(Dispatchers.IO) {
         val req = baseBuilder("/api/v1/recordings/$serverId/audio").get().build()
         client.newCall(req).execute().use { resp ->
@@ -283,6 +289,29 @@ class ApiClient(private val prefs: SecurePrefs) {
                 throw IllegalStateException("下载音频失败 (${resp.code})")
             }
             decodeResponseBytes(resp)
+        }
+    }
+
+    /**
+     * Fetches an AES-256-GCM encrypted byte-range chunk for real-time streaming playback
+     * directly from server/NAS without downloading the entire file to phone storage.
+     */
+    fun downloadAudioChunkBlocking(serverId: String, start: Long, endInclusive: Long): AudioChunk {
+        val req = baseBuilder("/api/v1/recordings/$serverId/audio")
+            .header("Range", "bytes=$start-$endInclusive")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val plain = decodeResponseBytes(resp)
+            if (!resp.isSuccessful && resp.code != 206) {
+                val errText = String(plain, Charsets.UTF_8)
+                throw IllegalStateException(formatHttpError("串流音频失败", resp, errText))
+            }
+            val total = resp.header("X-VD-Total-Size")?.toLongOrNull()
+                ?: if (resp.code == 200) plain.size.toLong() else (start + plain.size)
+            val actualStart = resp.header("X-VD-Range-Start")?.toLongOrNull()
+                ?: if (resp.code == 200) 0L else start
+            return AudioChunk(bytes = plain, totalSize = total, rangeStart = actualStart)
         }
     }
 

@@ -111,11 +111,19 @@ def test_encrypted_upload_responses_storage_and_delete(settings, wav_audio):
         assert decoded_json(settings, detail) == item
         assert detail.content != client.get(recording, headers=header(settings)).content
 
-        encrypted = client.get(recording + "/audio", headers={**header(settings), "Range": "bytes=0-5"})
+        encrypted = client.get(recording + "/audio", headers=header(settings))
         assert encrypted.status_code == 200
         assert encrypted.headers["x-vd-audio-type"] == "audio/wav"
-        assert encrypted.headers["accept-ranges"] == "none"
+        assert encrypted.headers["accept-ranges"] == "bytes"
+        assert encrypted.headers["x-vd-total-size"] == str(len(wav_audio))
         assert decode(settings, encrypted) == wav_audio
+
+        encrypted_chunk = client.get(recording + "/audio", headers={**header(settings), "Range": "bytes=0-5"})
+        assert encrypted_chunk.status_code == 206
+        assert encrypted_chunk.headers["x-vd-total-size"] == str(len(wav_audio))
+        assert encrypted_chunk.headers["x-vd-range-start"] == "0"
+        assert encrypted_chunk.headers["x-vd-range-end"] == "5"
+        assert decode(settings, encrypted_chunk) == wav_audio[:6]
 
         blob = settings.data_dir / "audio" / "2026-12-07" / f"{item['id']}.enc"
         stored = blob.read_bytes()

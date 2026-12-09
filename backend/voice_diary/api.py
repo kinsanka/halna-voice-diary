@@ -7,6 +7,7 @@ import threading
 import time
 from asyncio import Semaphore
 from base64 import b64decode, b64encode
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from datetime import date as calendar_date
@@ -403,19 +404,60 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
     def get_recording(request: Request, recording_id: str):
         return reply(request, store.item(find(recording_id)))
 
+    audio_stream_cache: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+    audio_cache_lock = threading.Lock()
+    AUDIO_CACHE_MAX = 2
+    AUDIO_CACHE_TTL_SEC = 90.0
+
+    def read_audio_cached(row) -> tuple[bytes, str]:
+        rec_id = row["id"]
+        now_m = time.monotonic()
+        with audio_cache_lock:
+            cached = audio_stream_cache.get(rec_id)
+            if cached is not None:
+                ts, blob, mime = cached
+                if now_m - ts <= AUDIO_CACHE_TTL_SEC:
+                    audio_stream_cache.move_to_end(rec_id)
+                    return blob, mime
+                audio_stream_cache.pop(rec_id, None)
+        blob = store.read_audio(row)
+        mime = row["mime_type"]
+        with audio_cache_lock:
+            audio_stream_cache[rec_id] = (now_m, blob, mime)
+            audio_stream_cache.move_to_end(rec_id)
+            while len(audio_stream_cache) > AUDIO_CACHE_MAX:
+                audio_stream_cache.popitem(last=False)
+        return blob, mime
+
     @recordings.get("/{recording_id}/audio")
     def get_audio(request: Request, recording_id: str):
         row = find(recording_id)
         try:
-            audio = store.read_audio(row)
+            audio, mime = read_audio_cached(row)
         except FileNotFoundError:
             raise HTTPException(404, "Audio not found") from None
-        if getattr(request.state, "encrypted", False):
-            return encrypted_body(audio, 200, {
-                **NO_STORE, "X-VD-Audio-Type": row["mime_type"], "Accept-Ranges": "none",
-            })
         length = len(audio)
-        selected = audio_range(request.headers.get("range"), length)
+        range_header = request.headers.get("range")
+        if getattr(request.state, "encrypted", False):
+            if range_header:
+                selected = audio_range(range_header, length)
+                if selected is not None:
+                    start, end = selected
+                    return encrypted_body(audio[start : end + 1], 206, {
+                        **NO_STORE,
+                        "X-VD-Audio-Type": mime,
+                        "X-VD-Total-Size": str(length),
+                        "X-VD-Range-Start": str(start),
+                        "X-VD-Range-End": str(end),
+                        "Accept-Ranges": "bytes",
+                    })
+            return encrypted_body(audio, 200, {
+                **NO_STORE,
+                "X-VD-Audio-Type": mime,
+                "X-VD-Total-Size": str(length),
+                "Accept-Ranges": "bytes",
+            })
+        selected = audio_range(range_header, length)
         headers = {**NO_STORE, "Accept-Ranges": "bytes"}
         if selected is None:
             start, end, status = 0, length - 1, 200
@@ -424,7 +466,7 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
             status = 206
             headers["Content-Range"] = f"bytes {start}-{end}/{length}"
         headers["Content-Length"] = str(end - start + 1)
-        return StreamingResponse(chunks(audio, start, end), status, headers, row["mime_type"])
+        return StreamingResponse(chunks(audio, start, end), status, headers, mime)
 
     @recordings.post("/{recording_id}/retry")
     def retry(request: Request, recording_id: str):
