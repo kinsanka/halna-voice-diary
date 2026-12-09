@@ -53,6 +53,7 @@ class Settings:
     model: str = "qwen-audio-3.1-captioner"
     dashscope_url: str = DEFAULT_DASHSCOPE_URL
     raw_to_daily: bool = True
+    audio_dir: Path | None = None
 
     @classmethod
     def load(cls, env_file: Path = DEFAULT_ENV) -> "Settings":
@@ -78,6 +79,7 @@ class Settings:
         raw_to_daily = get("VOICE_DIARY_RAW_TO_DAILY", "true").lower()
         if raw_to_daily not in {"true", "false"}:
             raise ValueError("VOICE_DIARY_RAW_TO_DAILY must be true or false")
+        audio_dir_raw = get("VOICE_DIARY_AUDIO_DIR", "").strip()
         return cls(
             token=token,
             key=key,
@@ -91,6 +93,7 @@ class Settings:
             model=get("QWEN_CAPTIONER_MODEL", "qwen-audio-3.1-captioner"),
             dashscope_url=get("DASHSCOPE_BASE_URL", DEFAULT_DASHSCOPE_URL).rstrip("/"),
             raw_to_daily=raw_to_daily == "true",
+            audio_dir=Path(audio_dir_raw).expanduser() if audio_dir_raw else None,
         )
 
     def captioner_key(self) -> str | None:

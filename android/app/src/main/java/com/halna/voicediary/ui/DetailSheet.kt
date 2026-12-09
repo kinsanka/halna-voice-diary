@@ -422,8 +422,8 @@ fun RecordingDetailSheet(
                         Text(
                             when {
                                 isUploadingNow -> "上传中…"
-                                entry.serverId == null -> "重新上传"
-                                else -> "重新提交"
+                                entry.serverId == null -> "立即上传"
+                                else -> "排队重转"
                             }
                         )
                     }

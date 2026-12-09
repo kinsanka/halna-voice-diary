@@ -473,8 +473,49 @@ class RecordingRepository(context: Context) {
                     reloadFromDb()
                 }
             }
+
+            // 4) Free phone storage by deleting local .vdenc files already confirmed on server
+            pruneUploadedLocalAudio()
         } finally {
             _isSyncing.value = false
+        }
+    }
+
+    private fun pruneUploadedLocalAudio() {
+        val metas = db.listMeta()
+        val activeLocalPaths = HashSet<String>()
+        val clearedClientIds = mutableListOf<String>()
+        var freedFiles = 0
+
+        for (m in metas) {
+            val path = m.localEncPath ?: continue
+            if (m.serverId != null) {
+                // Already safely uploaded to server/NAS -> shred local copy to save phone storage
+                val f = File(path)
+                if (f.exists()) {
+                    VaultCrypto.shredFile(f)
+                    freedFiles += 1
+                }
+                clearedClientIds.add(m.clientId)
+            } else {
+                activeLocalPaths.add(path)
+            }
+        }
+        if (clearedClientIds.isNotEmpty()) {
+            db.clearLocalEncPaths(clearedClientIds)
+        }
+        // Also remove any orphaned .vdenc files not tied to an unsynced recording
+        vaultAudioDir().listFiles()?.forEach { f ->
+            if (f.name.endsWith(".vdenc") &&
+                !inFlightTempFiles.contains(f.name) &&
+                f.absolutePath !in activeLocalPaths
+            ) {
+                VaultCrypto.shredFile(f)
+                freedFiles += 1
+            }
+        }
+        if (freedFiles > 0) {
+            AppDebugLog.i("STORAGE", "已自动清理手机端已上传音频 ($freedFiles 个文件)")
         }
     }
 
@@ -710,7 +751,15 @@ class RecordingRepository(context: Context) {
                 plainAudio.fill(0)
             }
             setUploadProgress(clientId, 1.0f)
-            val merged = uploaded.copy(localEncPath = current.localEncPath, createdAtMs = current.createdAtMs)
+            // Upload confirmed on server/NAS -> immediately shred local phone copy to save storage!
+            val serverConfirmed = uploaded.serverId != null
+            if (serverConfirmed) {
+                VaultCrypto.shredFile(encFile)
+            }
+            val merged = uploaded.copy(
+                localEncPath = if (serverConfirmed) null else current.localEncPath,
+                createdAtMs = current.createdAtMs
+            )
             db.upsert(merged)
             reloadFromDb()
             if (merged.serverId != null &&
@@ -791,27 +840,24 @@ class RecordingRepository(context: Context) {
             }
         } else if (prefs.isServerConfigured()) {
             uploadMutex.withLock {
-                // Immediately show uploading/resubmitting progress bar in UI, one at a time
-                setUploadProgress(entry.clientId, 0.25f)
-                db.upsert(entry.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
+                // Audio is already stored on server/NAS: NO re-upload, just re-queue for transcription!
+                db.upsert(entry.copy(status = RecordingEntry.STATUS_QUEUED, errorMessage = null))
                 reloadFromDb()
                 try {
                     val updated = api.retryRecording(entry.serverId)
-                    setUploadProgress(entry.clientId, 1.0f)
                     db.upsert(updated.copy(localEncPath = entry.localEncPath, createdAtMs = entry.createdAtMs))
                     reloadFromDb()
                     pollUntilSettled(entry.clientId, entry.serverId)
                 } catch (err: Exception) {
-                    AppDebugLog.e("SYNC", "服务端重试失败：${entry.serverId}", err)
+                    AppDebugLog.e("SYNC", "服务端重排转写失败：${entry.serverId}", err)
                     db.upsert(
                         entry.copy(
                             status = RecordingEntry.STATUS_FAILED,
-                            errorMessage = "${err.javaClass.simpleName}: ${err.message ?: "重试失败"}"
+                            errorMessage = "${err.javaClass.simpleName}: ${err.message ?: "重排转写失败"}"
                         )
                     )
                     reloadFromDb()
                 } finally {
-                    setUploadProgress(entry.clientId, null)
                     delay(400L)
                 }
             }

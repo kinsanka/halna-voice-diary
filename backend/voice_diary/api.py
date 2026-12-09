@@ -180,7 +180,7 @@ def chunks(data: bytes, start: int, end: int):
 
 def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAPI:
     encryption = Encryption(settings.key)
-    store = Store(settings.data_dir, encryption)
+    store = Store(settings.data_dir, encryption, audio_dir=settings.audio_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

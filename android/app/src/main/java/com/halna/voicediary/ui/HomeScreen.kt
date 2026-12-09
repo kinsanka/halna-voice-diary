@@ -1207,7 +1207,7 @@ private fun FourStatusTableCard(
 
             if (selectedTab == 3 && failedEntries.isNotEmpty()) {
                 Text(
-                    text = "后端每 30 分钟会自动重提失败录音；也可点下方按钮立即重提。",
+                    text = "音频已在服务器，无需重复上传；后端每 30 分钟自动排队重转，也可立即入队等待结果。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1288,7 +1288,7 @@ private fun FourStatusTableCard(
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = if (selectedTab == 0) "上传" else "重新上传",
+                                            text = if (selectedTab == 0) "上传" else "重新转写",
                                             style = MaterialTheme.typography.labelMedium
                                         )
                                     }
@@ -1335,7 +1335,7 @@ private fun FourStatusTableCard(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (selectedTab == 0) "全部立即上传 (${currentEntries.size})" else "全部重新上传 (${currentEntries.size})",
+                                    text = if (selectedTab == 0) "全部立即上传 (${currentEntries.size})" else "全部排队重转 (${currentEntries.size})",
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }

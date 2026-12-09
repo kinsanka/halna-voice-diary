@@ -140,9 +140,10 @@ def now() -> str:
 
 
 class Store:
-    def __init__(self, data_dir: Path, encryption: Encryption):
+    def __init__(self, data_dir: Path, encryption: Encryption, audio_dir: Path | None = None):
         self.data_dir = data_dir
-        self.audio_dir = data_dir / "audio"
+        self.local_audio_dir = data_dir / "audio"
+        self.audio_dir = audio_dir if audio_dir is not None else self.local_audio_dir
         self.db_path = data_dir / "voice_diary.sqlite3"
         self.encryption = encryption
 
@@ -197,7 +198,11 @@ class Store:
                 raise
 
     def audio_path(self, row: sqlite3.Row | dict) -> Path:
-        return self.audio_dir / row["local_date"] / f"{row['id']}.enc"
+        primary = self.audio_dir / row["local_date"] / f"{row['id']}.enc"
+        if primary.exists() or self.audio_dir == self.local_audio_dir:
+            return primary
+        fallback = self.local_audio_dir / row["local_date"] / f"{row['id']}.enc"
+        return fallback if fallback.exists() else primary
 
     def private_data(self, row: sqlite3.Row) -> dict:
         return json.loads(self.encryption.open_storage("recording", row["id"], row["private_data"]))

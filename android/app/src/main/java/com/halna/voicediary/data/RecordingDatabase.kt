@@ -198,6 +198,22 @@ class RecordingDatabase(context: Context) :
         writableDatabase.delete("recordings", "client_id = ?", arrayOf(clientId))
     }
 
+    @Synchronized
+    fun clearLocalEncPaths(clientIds: Collection<String>) {
+        if (clientIds.isEmpty()) return
+        val wdb = writableDatabase
+        wdb.beginTransaction()
+        try {
+            val cv = ContentValues().apply { putNull("local_enc_path") }
+            for (cid in clientIds) {
+                wdb.update("recordings", cv, "client_id = ?", arrayOf(cid))
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+    }
+
     private fun readCursor(c: Cursor): RecordingEntry {
         return RecordingEntry(
             clientId = c.getString(c.getColumnIndexOrThrow("client_id")),
