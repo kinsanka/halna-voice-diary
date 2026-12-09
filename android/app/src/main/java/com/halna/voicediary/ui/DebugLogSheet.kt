@@ -23,8 +23,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -41,7 +44,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -55,12 +60,17 @@ import com.halna.voicediary.data.DebugLogEntry
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DebugLogSheet(
+    onUploadLogs: (suspend (List<DebugLogEntry>) -> Result<String>)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val allEntries by AppDebugLog.entries.collectAsState()
     var filter by remember { mutableStateOf("ALL") }
+    var isUploading by remember { mutableStateOf(false) }
+    var uploadNotice by remember { mutableStateOf<String?>(null) }
+    var uploadError by remember { mutableStateOf<String?>(null) }
     val expandedIds = remember { mutableStateMapOf<Long, Boolean>() }
 
     val filtered = remember(allEntries, filter) {
@@ -131,6 +141,71 @@ fun DebugLogSheet(
                         selected = filter == key,
                         onClick = { filter = key },
                         label = { Text(label) }
+                    )
+                }
+            }
+
+            if (onUploadLogs != null) {
+                Button(
+                    onClick = {
+                        if (isUploading) return@Button
+                        val snapshot = filtered.ifEmpty { allEntries }
+                        if (snapshot.isEmpty()) return@Button
+                        isUploading = true
+                        uploadNotice = null
+                        uploadError = null
+                        scope.launch {
+                            val res = onUploadLogs(snapshot)
+                            isUploading = false
+                            res.onSuccess { fname ->
+                                uploadNotice = "已加密回传 ${snapshot.size} 条日志到电脑端（$fname），可直接排查。"
+                                Toast.makeText(context, "日志已上传至电脑端", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                uploadError = err.message ?: "上传失败，请检查网络连接"
+                            }
+                        }
+                    },
+                    enabled = !isUploading && allEntries.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isUploading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    } else {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isUploading) "正在加密回传日志…" else "一键回传日志给电脑端排查")
+                }
+            }
+
+            if (!uploadNotice.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = uploadNotice!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            } else if (!uploadError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "回传失败：${uploadError!!}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }
             }

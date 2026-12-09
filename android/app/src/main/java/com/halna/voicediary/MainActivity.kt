@@ -220,6 +220,7 @@ class MainActivity : ComponentActivity() {
 
                 if (showDebugLog) {
                     DebugLogSheet(
+                        onUploadLogs = { entries -> repo.uploadDebugLogs(entries) },
                         onDismiss = { showDebugLog = false }
                     )
                 }

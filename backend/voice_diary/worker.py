@@ -98,11 +98,18 @@ class Worker:
                 audio, row["mime_type"], self.settings.data_dir, row["model"], key,
             )
         except CaptionError as error:
+            log.warning("Recording %s transcription failed: %s", row["id"], error)
             self.store.finish_transcription(row, "failed", error=str(error))
         except Exception as error:
-            log.error("Recording processing failed (%s)", type(error).__name__)
+            log.error("Recording %s processing failed (%s)", row["id"], type(error).__name__)
             self.store.finish_transcription(row, "failed", error="Could not process stored audio")
         else:
+            log.info(
+                "Recording %s transcription completed (%d chars, %d segs)",
+                row["id"],
+                len(caption.get("transcript") or ""),
+                len(caption.get("segments") or []),
+            )
             self.store.finish_transcription(row, "completed", caption=caption)
             try:
                 counts = self.store.apply_voice_extractions(

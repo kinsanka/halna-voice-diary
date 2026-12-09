@@ -764,6 +764,33 @@ class RecordingRepository(context: Context) {
         }
     }
 
+    suspend fun uploadDebugLogs(
+        entries: List<DebugLogEntry> = AppDebugLog.entries.value,
+        note: String = ""
+    ): Result<String> {
+        if (!prefs.isServerConfigured()) {
+            return Result.failure(IllegalStateException("尚未连接后端服务器，无法上传日志"))
+        }
+        val text = AppDebugLog.exportText(entries)
+        if (text.isBlank()) {
+            return Result.failure(IllegalStateException("当前没有可上传的调试日志"))
+        }
+        return runCatching {
+            val filename = api.uploadDebugLogs(
+                logsText = text,
+                entryCount = entries.size,
+                appVersion = com.halna.voicediary.BuildConfig.VERSION_NAME,
+                deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+                androidVersion = android.os.Build.VERSION.RELEASE ?: android.os.Build.VERSION.SDK_INT.toString(),
+                note = note
+            )
+            AppDebugLog.i("SYNC", "已加密上传 ${entries.size} 条调试日志到电脑端", "file=$filename")
+            filename
+        }.onFailure { err ->
+            AppDebugLog.e("SYNC", "上传调试日志失败", err)
+        }
+    }
+
     suspend fun uploadSingle(clientId: String) = uploadMutex.withLock {
         if (!prefs.isServerConfigured()) return@withLock
         val current = db.findByClientId(clientId) ?: return@withLock

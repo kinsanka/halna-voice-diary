@@ -307,3 +307,33 @@ def test_android_m4a_encrypted_filename(settings):
         downloaded = client.get(f"{URL}/{item['id']}/audio", headers=header(settings))
         assert downloaded.headers["x-vd-audio-type"] == "audio/mp4"
         assert decode(settings, downloaded) == audio
+
+
+def test_encrypted_debug_log_upload_and_redaction(settings):
+    from base64 import b64encode
+
+    with TestClient(create_app(settings)) as client:
+        raw_payload = json.dumps({
+            "logs": "[16:50:00] [ERROR] [SYNC] failed Authorization: Bearer supersecret12345\nline2",
+            "entry_count": 2,
+            "app_version": "1.3.20",
+            "device_model": "OnePlus Test",
+            "android_version": "15",
+            "note": "upload check",
+        }).encode("utf-8")
+        sealed_b64 = b64encode(encode(settings.key, raw_payload)).decode("ascii")
+        resp = client.post(
+            "/api/v1/debug/logs",
+            headers={**header(settings), "X-VD-Body-Enc": "aes-256-gcm-b64"},
+            json={"enc": sealed_b64},
+        )
+        assert resp.status_code == 201
+        body = decoded_json(settings, resp)
+        assert body["saved"] is True
+        assert body["entries"] == 2
+        saved_file = settings.data_dir / "client_logs" / body["filename"]
+        assert saved_file.is_file()
+        content = saved_file.read_text(encoding="utf-8")
+        assert "supersecret12345" not in content
+        assert "[REDACTED]" in content
+        assert "app_version: 1.3.20" in content

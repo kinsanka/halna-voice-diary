@@ -27,6 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .captioner import AUDIO_FORMATS, Captioner
 from .config import SHANGHAI, Settings
 from .crypto import ALGORITHM, NOTE_AAD, OVERHEAD, Encryption, json_bytes
+from .files import atomic_write, private_dir
 from .storage import STATUSES, Store, now
 from .worker import Worker
 
@@ -713,8 +714,70 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
             headers=NO_STORE,
         )
 
+    debug_router = APIRouter(prefix="/api/v1/debug", dependencies=[Depends(authorize)])
+    _log_redact_re = re.compile(
+        r"(?i)(bearer\s+[A-Za-z0-9._-]+|(?:token|encryption_key|api_key|password)\s*[:=]\s*\"?[A-Za-z0-9+/=._-]{8,}\"?)"
+    )
+
+    @debug_router.post("/logs")
+    async def upload_debug_logs(request: Request):
+        payload = await read_encrypted_json_body(request, max_bytes=512 * 1024, label="debug log payload")
+        assert payload is not None
+        raw_logs = payload.get("logs")
+        if not isinstance(raw_logs, str) or not raw_logs.strip():
+            raise HTTPException(422, "logs must be a non-empty string")
+        app_version = str(payload.get("app_version") or "unknown")[:40]
+        device_model = str(payload.get("device_model") or "unknown")[:80]
+        android_version = str(payload.get("android_version") or "unknown")[:40]
+        entry_count = payload.get("entry_count")
+        try:
+            entry_count_int = max(0, int(entry_count)) if entry_count is not None else raw_logs.count("\n") + 1
+        except (TypeError, ValueError):
+            entry_count_int = raw_logs.count("\n") + 1
+        note = str(payload.get("note") or "").strip()[:300]
+
+        sanitized = _log_redact_re.sub("[REDACTED]", raw_logs).strip()
+        ts_now = datetime.now(SHANGHAI)
+        ts_slug = ts_now.strftime("%Y%m%d_%H%M%S")
+        fname = f"phone_{ts_slug}_{secrets.token_hex(3)}.log"
+        header = (
+            f"# Halna Voice Diary Client Debug Log\n"
+            f"# received_at: {ts_now.isoformat(timespec='seconds')}\n"
+            f"# app_version: {app_version}\n"
+            f"# device: {device_model} (Android {android_version})\n"
+            f"# entries: {entry_count_int}\n"
+            + (f"# note: {note}\n" if note else "")
+            + "\n"
+        )
+        content_bytes = (header + sanitized + "\n").encode("utf-8", errors="replace")
+
+        def _save_log() -> str:
+            log_dir = settings.data_dir / "client_logs"
+            private_dir(log_dir)
+            target = log_dir / fname
+            atomic_write(target, content_bytes, mode=0o600)
+            existing = sorted(log_dir.glob("phone_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in existing[20:]:
+                stale.unlink(missing_ok=True)
+            return fname
+
+        saved_name = await run_in_threadpool(_save_log)
+        log.info("Saved encrypted client debug log: %s (%d bytes, %d entries)", saved_name, len(content_bytes), entry_count_int)
+        return reply(
+            request,
+            {
+                "saved": True,
+                "filename": saved_name,
+                "bytes": len(content_bytes),
+                "entries": entry_count_int,
+                "received_at": ts_now.isoformat(timespec="seconds"),
+            },
+            201,
+        )
+
     app.include_router(recordings)
     app.include_router(coach)
     app.include_router(summaries)
     app.include_router(life_router)
+    app.include_router(debug_router)
     return app

@@ -775,6 +775,37 @@ class ApiClient(private val prefs: SecurePrefs) {
         client.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 404 }
     }
 
+    suspend fun uploadDebugLogs(
+        logsText: String,
+        entryCount: Int,
+        appVersion: String,
+        deviceModel: String,
+        androidVersion: String,
+        note: String = ""
+    ): String = withContext(Dispatchers.IO) {
+        val bodyObj = JSONObject()
+            .put("logs", logsText.take(400_000))
+            .put("entry_count", entryCount)
+            .put("app_version", appVersion)
+            .put("device_model", deviceModel)
+            .put("android_version", androidVersion)
+        if (note.isNotBlank()) {
+            bodyObj.put("note", note.take(300))
+        }
+        val plainBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
+        val reqBuilder = baseBuilder("/api/v1/debug/logs")
+        attachEncryptedJsonBody(reqBuilder, plainBytes)
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val text = String(decodeResponseBytes(resp), Charsets.UTF_8)
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(formatHttpError("上传调试日志失败", resp, text))
+            }
+            val obj = JSONObject(text)
+            obj.optString("filename", "uploaded.log")
+        }
+    }
+
     private fun parseTaskArray(arr: org.json.JSONArray?): List<CoachTask> {
         if (arr == null) return emptyList()
         return buildList {

@@ -1253,7 +1253,7 @@ private fun FourStatusTableCard(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
-                                    val dateLabel = formatDateKey(item.startedAt)
+                                    val dateLabel = if (item.startedAt.length >= 10) item.startedAt.substring(5, 10) else formatDateKey(item.startedAt)
                                     val timeRange = formatTimeRange(item.startedAt, item.endedAt)
                                     val dur = formatDurationMs(item.durationMs)
                                     Text(

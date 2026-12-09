@@ -104,3 +104,42 @@ def test_parse_extracted_tasks_media_flag():
     assert parsed["summary"] == "刷短视频/媒体外放"
     assert parsed["has_media_playback"] is True
     assert parsed["todos"] == []
+
+
+def test_resilient_chunk_splits_on_timeout(tmp_path, monkeypatch):
+    from voice_diary.captioner import Captioner
+
+    long_mp3 = tmp_path / "long_timeout.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=120",
+            "-ac", "1", "-ar", "16000", "-b:a", "48k", str(long_mp3),
+        ],
+        check=True,
+    )
+    mp3_bytes = long_mp3.read_bytes()
+    cap = Captioner("https://dashscope.aliyuncs.com/compatible-mode/v1")
+    calls: list[int] = []
+
+    def fake_single(piece: bytes, model: str, key: str) -> dict:
+        calls.append(len(piece))
+        # Simulate timeout on full 120s chunk, succeed on <=65s split sub-chunks
+        if len(piece) > 500_000:
+            raise CaptionError("DashScope captioner timed out (status=RUNNING after 300s)")
+        return {
+            "transcript": f"sub_{len(calls)}",
+            "summary": "分段成功",
+            "mood": "平静",
+            "scene": "室内",
+            "speakers": ["说话人1"],
+            "segments": [{"start_sec": 1.0, "end_sec": 3.0, "speaker": "说话人1", "text": f"sub_{len(calls)}"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 10},
+        }
+
+    monkeypatch.setattr(cap, "_run_single_captioner_chunk", fake_single)
+    offset, merged = cap._transcribe_captioner_chunk_resilient(0.0, mp3_bytes, tmp_path, "qwen-audio-3.1-captioner", "k")
+    assert offset == 0.0
+    assert len(calls) == 3  # 1 failed full chunk + 2 succeeded 60s sub-chunks
+    assert merged["transcript"] == "sub_2\nsub_3"
+    assert [seg["start_sec"] for seg in merged["segments"]] == [1.0, 62.0]
+    assert merged["usage"] == {"prompt_tokens": 10, "completion_tokens": 20}

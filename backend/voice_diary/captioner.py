@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,8 @@ import httpx
 
 from .config import SHANGHAI
 
+log = logging.getLogger(__name__)
+
 AUDIO_FORMATS = {
     ".m4a": ("audio/mp4", "mov"),
     ".wav": ("audio/wav", "wav"),
@@ -24,7 +27,10 @@ AUDIO_FORMATS = {
 }
 DEMUXERS = dict(AUDIO_FORMATS.values())
 MAX_CONVERTED_BYTES = 32_000_000
-CAPTIONER_CHUNK_SEC = 270
+CAPTIONER_CHUNK_SEC = 150
+CAPTIONER_MIN_SUBCHUNK_SEC = 45
+CAPTIONER_POLL_INTERVAL_SEC = 2.0
+CAPTIONER_MAX_POLLS = 150  # 300s (5 min) per chunk before triggering sub-chunk split/retry
 SINGLE_CHUNK_MAX_BYTES = 6_500_000
 MAX_PROVIDER_RESPONSE = 2 * 1024 * 1024
 PROMPT = """请处理这段私人语音日记录音。忠实转写（包含手机外放/短视频内容也保留原文以便回看），不要补写没听到的内容。
@@ -767,15 +773,17 @@ class Captioner:
                 if not task_id:
                     raise CaptionError("DashScope captioner returned no task_id")
 
-                # 3) Poll until completion (typically 2-15 seconds per <=4.5min chunk)
+                # 3) Poll until completion (typically 10-70s per <=2.5min chunk; allow up to 300s)
                 task_body = None
-                for _ in range(80):
-                    time.sleep(1.5)
+                last_status = "UNKNOWN"
+                for _ in range(CAPTIONER_MAX_POLLS):
+                    time.sleep(CAPTIONER_POLL_INTERVAL_SEC)
                     st_resp = client.get(f"{self.ws_host}/api/v1/tasks/{task_id}", headers=auth)
                     if not st_resp.is_success:
                         continue
                     body = st_resp.json()
-                    status = (body.get("output") or {}).get("task_status")
+                    status = (body.get("output") or {}).get("task_status") or "UNKNOWN"
+                    last_status = status
                     if status == "SUCCEEDED":
                         task_body = body
                         break
@@ -783,7 +791,8 @@ class Captioner:
                         msg = (body.get("output") or {}).get("message") or status
                         raise CaptionError(f"DashScope captioner failed: {msg}")
                 if task_body is None:
-                    raise CaptionError("DashScope captioner timed out")
+                    waited = int(CAPTIONER_MAX_POLLS * CAPTIONER_POLL_INTERVAL_SEC)
+                    raise CaptionError(f"DashScope captioner timed out (status={last_status} after {waited}s)")
 
                 out = task_body.get("output") or {}
                 tr_url = out.get("transcription_url") or (
@@ -804,19 +813,113 @@ class Captioner:
         except (ValueError, KeyError, TypeError):
             raise CaptionError("DashScope returned an invalid captioner response") from None
 
+    def _transcribe_captioner_chunk_resilient(
+        self,
+        offset: float,
+        mp3_bytes: bytes,
+        work_dir: Path,
+        model: str,
+        key: str,
+        depth: int = 0,
+    ) -> tuple[float, dict]:
+        """Run one captioner chunk; on timeout/transient/content-filter error, auto-split into smaller sub-chunks."""
+        t0 = time.monotonic()
+        try:
+            res = self._run_single_captioner_chunk(mp3_bytes, model, key)
+            log.info(
+                "Captioner chunk ok (offset=%.0fs, bytes=%d, depth=%d, elapsed=%.1fs)",
+                offset, len(mp3_bytes), depth, time.monotonic() - t0,
+            )
+            return offset, res
+        except CaptionError as first_err:
+            err_msg = str(first_err)
+            err_lower = err_msg.lower()
+            is_retryable = any(
+                kw in err_lower
+                for kw in ("timed out", "connection failed", "http 5", "http 429", "inappropriate-content")
+            )
+            dur = probe_mp3_duration(mp3_bytes, work_dir)
+            log.warning(
+                "Captioner chunk failed (offset=%.0fs, dur=%s, depth=%d, elapsed=%.1fs): %s",
+                offset, f"{dur:.1f}s" if dur else "?", depth, time.monotonic() - t0, err_msg,
+            )
+            # If the chunk is still long enough to bisect, split in half and transcribe sub-chunks!
+            if is_retryable and depth < 2 and dur is not None and dur > CAPTIONER_MIN_SUBCHUNK_SEC * 1.5:
+                sub_sec = max(CAPTIONER_MIN_SUBCHUNK_SEC, int(math.ceil(dur / 2.0)))
+                sub_chunks = split_mp3_chunks(mp3_bytes, work_dir, sub_sec)
+                if len(sub_chunks) > 1:
+                    log.info(
+                        "Splitting failed chunk (offset=%.0fs, dur=%.1fs) into %d x <=%ds sub-chunks",
+                        offset, dur, len(sub_chunks), sub_sec,
+                    )
+                    sub_results: list[tuple[float, dict]] = []
+                    sub_errors: list[str] = []
+                    for sub_off, sub_bytes in sub_chunks:
+                        try:
+                            _, sub_res = self._transcribe_captioner_chunk_resilient(
+                                offset + sub_off, sub_bytes, work_dir, model, key, depth=depth + 1
+                            )
+                            sub_results.append((sub_off, sub_res))
+                        except CaptionError as sub_err:
+                            sub_errors.append(str(sub_err))
+                            if "inappropriate-content" not in str(sub_err).lower():
+                                raise
+                    if sub_results:
+                        return offset, merge_caption_chunks(sub_results)
+                    if sub_errors:
+                        raise CaptionError(sub_errors[0]) from None
+
+            # One quick retry for short chunks on transient timeout/network error
+            if is_retryable and "inappropriate-content" not in err_lower:
+                time.sleep(3.0)
+                try:
+                    res = self._run_single_captioner_chunk(mp3_bytes, model, key)
+                    log.info(
+                        "Captioner chunk retry ok (offset=%.0fs, depth=%d, elapsed=%.1fs)",
+                        offset, depth, time.monotonic() - t0,
+                    )
+                    return offset, res
+                except CaptionError:
+                    raise
+            raise
+
     def _transcribe_native_captioner(self, mp3_bytes: bytes, work_dir: Path, model: str, key: str) -> dict:
         """Official async DashScope pipeline for qwen-audio-3.1-captioner + qwen3.8-flash task extraction.
-        Long audio (>4.5 min) is transparently split into <=4.5 min chunks and merged seamlessly."""
+        Long audio (>2.5 min) is transparently split into <=2.5 min chunks with automatic sub-chunk fallback."""
         chunks = split_mp3_chunks(mp3_bytes, work_dir, CAPTIONER_CHUNK_SEC)
         if len(chunks) == 1:
-            result = self._run_single_captioner_chunk(chunks[0][1], model, key)
+            _, result = self._transcribe_captioner_chunk_resilient(
+                chunks[0][0], chunks[0][1], work_dir, model, key
+            )
         else:
+            log.info("Transcribing %d MP3 chunks (<=%ds each, workers=%d)", len(chunks), CAPTIONER_CHUNK_SEC, min(3, len(chunks)))
             with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
                 futures = [
-                    (offset, pool.submit(self._run_single_captioner_chunk, piece, model, key))
+                    (
+                        offset,
+                        pool.submit(
+                            self._transcribe_captioner_chunk_resilient,
+                            offset, piece, work_dir, model, key,
+                        ),
+                    )
                     for offset, piece in chunks
                 ]
-                chunk_results = [(offset, fut.result()) for offset, fut in futures]
+                chunk_results = []
+                skipped_content_filter = 0
+                first_error: Exception | None = None
+                for offset, fut in futures:
+                    try:
+                        chunk_results.append(fut.result())
+                    except CaptionError as err:
+                        if "inappropriate-content" in str(err).lower():
+                            skipped_content_filter += 1
+                            log.warning("Skipping content-filtered chunk at offset=%.0fs", offset)
+                        elif first_error is None:
+                            first_error = err
+                if first_error is not None:
+                    raise first_error
+                if not chunk_results:
+                    raise CaptionError("DashScope captioner failed: inappropriate-content")
             result = merge_caption_chunks(chunk_results)
 
         acoustic_meta = result.pop("_acoustic_meta", "")
