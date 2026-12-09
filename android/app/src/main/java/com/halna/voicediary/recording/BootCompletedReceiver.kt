@@ -20,11 +20,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
         val app = context.applicationContext as? VoiceDiaryApp ?: return
         if (app.hasRepository()) {
-            val repo = app.repository
-            if (repo.prefs.keepAliveEnabled) {
-                KeepAliveService.start(context.applicationContext)
-            }
-            repo.triggerSync()
+            app.repository.triggerSync()
         }
         QuickRecordTileService.requestSync(context.applicationContext)
     }

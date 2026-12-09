@@ -2,6 +2,8 @@ package com.halna.voicediary
 
 import android.app.Application
 import android.os.Build
+import android.os.Process
+import com.halna.voicediary.data.AppDebugLog
 import com.halna.voicediary.data.RecordingRepository
 import java.io.File
 
@@ -13,8 +15,11 @@ class VoiceDiaryApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val isShortcut = currentProcessName().endsWith(":shortcut")
+        AppDebugLog.installCrashHandler(this, if (isShortcut) "SHORTCUT" else "MAIN")
         // Keep the isolated :shortcut accessibility process ultra-lightweight
-        if (currentProcessName().endsWith(":shortcut")) {
+        if (isShortcut) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "Process onCreate (pid=${Process.myPid()})")
             return
         }
         repository = RecordingRepository(this)

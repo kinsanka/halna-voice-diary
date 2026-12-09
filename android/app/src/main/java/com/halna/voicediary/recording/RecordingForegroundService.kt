@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -75,6 +77,19 @@ class RecordingForegroundService : Service() {
 
     @Volatile
     private var lastEncodeJob: Job? = null
+
+    @Volatile
+    private var micStateRequestReceiverRegistered = false
+
+    private val micStateRequestReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_REQUEST_MIC_STATE) return
+            broadcastMicState(
+                recording = isRecordingActive.get() && !isStopping.get(),
+                silenced = isMicSilenced
+            )
+        }
+    }
 
     private val repo get() = (application as VoiceDiaryApp).repository
 
@@ -159,6 +174,7 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterMicStateRequestReceiver()
         isStopping.set(true)
         stopAudioRecordHardware()
         runCatching { captureThread?.join(1000) }
@@ -202,6 +218,7 @@ class RecordingForegroundService : Service() {
             lastMicResumedAtMs = System.currentTimeMillis()
             attachAudioEffects(ar, noiseMode)
             registerMicSilenceCallback()
+            registerMicStateRequestReceiver()
             acquireRecordingWakeLock()
             ar.startRecording()
             broadcastMicState(recording = true, silenced = false)
@@ -398,8 +415,29 @@ class RecordingForegroundService : Service() {
         }.getOrDefault("")
     }
 
+    private fun registerMicStateRequestReceiver() {
+        if (micStateRequestReceiverRegistered) return
+        val filter = IntentFilter(ACTION_REQUEST_MIC_STATE)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(micStateRequestReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(micStateRequestReceiver, filter)
+            }
+            micStateRequestReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterMicStateRequestReceiver() {
+        if (!micStateRequestReceiverRegistered) return
+        micStateRequestReceiverRegistered = false
+        runCatching { unregisterReceiver(micStateRequestReceiver) }
+    }
+
     private fun stopAudioRecordHardware() {
         unregisterMicSilenceCallback()
+        unregisterMicStateRequestReceiver()
         trackedSessionId = -1
         isMicSilenced = false
         broadcastMicState(recording = false, silenced = false)
@@ -826,6 +864,7 @@ class RecordingForegroundService : Service() {
         const val ACTION_CAPTURE_DICTATION = "com.halna.voicediary.action.CAPTURE_DICTATION"
         const val ACTION_SYNC_CONFIG = "com.halna.voicediary.action.SYNC_CONFIG"
         const val ACTION_MIC_SILENCE_STATE = "com.halna.voicediary.action.MIC_SILENCE_STATE"
+        const val ACTION_REQUEST_MIC_STATE = "com.halna.voicediary.action.REQUEST_MIC_STATE"
 
         const val EXTRA_VIBRATE = "extra_vibrate"
         const val EXTRA_RECORDING = "extra_recording"
@@ -876,7 +915,11 @@ class RecordingForegroundService : Service() {
                 action = ACTION_TOGGLE
                 putExtra(EXTRA_VIBRATE, vibrate)
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            if (RecordingStateHolder.state.value.isRecording) {
+                runCatching { context.startService(intent) }
+            } else {
+                runCatching { ContextCompat.startForegroundService(context, intent) }
+            }
         }
 
         fun splitNow(context: Context) {

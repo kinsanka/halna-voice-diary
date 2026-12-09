@@ -1,13 +1,16 @@
 package com.halna.voicediary.data
 
+import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DebugLevel(val label: String) {
@@ -34,11 +37,17 @@ object AppDebugLog {
     private const val MAX_ENTRIES = 300
     private val SHANGHAI: ZoneId = ZoneId.of("Asia/Shanghai")
     private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(SHANGHAI)
+    private val DATE_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS").withZone(SHANGHAI)
     private val REDACT_RE = Regex("(?i)(bearer\\s+[A-Za-z0-9._-]+|(?:token|encryption_key|key|password)\\s*[:=]\\s*\"?[A-Za-z0-9+/=._-]{8,}\"?)")
 
     private val lock = Any()
+    private val diagLock = Any()
     private val seq = AtomicLong(0L)
     private val buffer = ArrayDeque<DebugLogEntry>(MAX_ENTRIES)
+    private val crashHandlerInstalled = AtomicBoolean(false)
+
+    @Volatile
+    private var diagFile: File? = null
 
     private val _entries = MutableStateFlow<List<DebugLogEntry>>(emptyList())
     val entries: StateFlow<List<DebugLogEntry>> = _entries.asStateFlow()
@@ -63,10 +72,74 @@ object AppDebugLog {
         append(DebugLevel.ERROR, tag, message, combined)
     }
 
+    fun attachContext(context: Context) {
+        diagFile = File(context.applicationContext.filesDir, "process_diag.log")
+    }
+
+    fun installCrashHandler(context: Context, processTag: String) {
+        attachContext(context)
+        if (!crashHandlerInstalled.compareAndSet(false, true)) return
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                recordProcessDiag(processTag, "UNCAUGHT on thread=${thread.name}", throwable)
+            } finally {
+                prev?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    fun recordProcessDiag(processTag: String, message: String, throwable: Throwable? = null) {
+        val file = diagFile ?: return
+        runCatching {
+            val ts = DATE_TIME_FMT.format(Instant.now())
+            val safeMsg = sanitize(message).take(400)
+            val line = buildString {
+                append('[').append(ts).append("] [").append(processTag.take(16)).append("] ").append(safeMsg).append('\n')
+                if (throwable != null) {
+                    val sw = StringWriter()
+                    throwable.printStackTrace(PrintWriter(sw))
+                    val stack = sanitize(sw.toString().lines().take(15).joinToString("\n"))
+                    append(stack.prependIndent("    ")).append('\n')
+                }
+            }
+            synchronized(diagLock) {
+                file.parentFile?.mkdirs()
+                file.appendText(line, Charsets.UTF_8)
+                if (file.length() > 16 * 1024L) {
+                    val bytes = file.readBytes()
+                    if (bytes.size > 12 * 1024) {
+                        var start = bytes.size - 12 * 1024
+                        while (start < bytes.size && bytes[start] != '\n'.code.toByte()) {
+                            start++
+                        }
+                        if (start + 1 < bytes.size) {
+                            file.writeBytes(bytes.copyOfRange(start + 1, bytes.size))
+                        } else {
+                            file.writeBytes(bytes.copyOfRange(bytes.size - 12 * 1024, bytes.size))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun readProcessDiag(): String {
+        val file = diagFile ?: return ""
+        return synchronized(diagLock) {
+            runCatching {
+                if (file.exists()) file.readText(Charsets.UTF_8).trim() else ""
+            }.getOrDefault("")
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
             buffer.clear()
             _entries.value = emptyList()
+        }
+        synchronized(diagLock) {
+            runCatching { diagFile?.delete() }
         }
     }
 
@@ -77,6 +150,12 @@ object AppDebugLog {
                 append(e.detail.prependIndent("    "))
                 append("\n")
             }
+        }
+        val diag = readProcessDiag()
+        if (diag.isNotBlank()) {
+            if (isNotEmpty()) append("\n")
+            append("--- 跨进程与崩溃诊断日志 ---\n")
+            append(diag)
         }
     }.trimEnd()
 

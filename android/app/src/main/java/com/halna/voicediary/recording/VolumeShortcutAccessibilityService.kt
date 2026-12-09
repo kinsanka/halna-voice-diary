@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import com.halna.voicediary.data.AppDebugLog
 
 /**
  * Lightweight AccessibilityService running in its own `:shortcut` process.
@@ -26,140 +27,165 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
     private var volUpDownAt: Long = 0L
     private var volDownDownAt: Long = 0L
     private var lastTriggerAt: Long = 0L
-    private var toggledOnByConnect: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var tracker: DictationCaptureTracker
     private var micStateReceiverRegistered = false
 
     private val idleFlushRunnable = Runnable {
-        if (!::tracker.isInitialized) return@Runnable
-        val captured = tracker.flushIfIdle(System.currentTimeMillis())
-        if (captured != null) {
-            forwardCapturedDictation(captured)
-        } else if (tracker.hasPending()) {
-            scheduleIdleFlush()
+        try {
+            if (!::tracker.isInitialized) return@Runnable
+            val captured = tracker.flushIfIdle(System.currentTimeMillis())
+            if (captured != null) {
+                forwardCapturedDictation(captured)
+            } else if (tracker.hasPending()) {
+                scheduleIdleFlush()
+            }
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "idleFlushRunnable error", t)
         }
     }
 
     private val micStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != RecordingForegroundService.ACTION_MIC_SILENCE_STATE) return
-            if (!::tracker.isInitialized) return
-            val recording = intent.getBooleanExtra(RecordingForegroundService.EXTRA_RECORDING, false)
-            val silenced = intent.getBooleanExtra(RecordingForegroundService.EXTRA_SILENCED, false)
-            val enabled = intent.getBooleanExtra(RecordingForegroundService.EXTRA_CAPTURE_DICTATION, true)
-            val nowMs = intent.getLongExtra(RecordingForegroundService.EXTRA_TIMESTAMP_MS, System.currentTimeMillis())
-            val flushed = tracker.updateMicState(recording, silenced, enabled, nowMs)
-            if (flushed != null) {
-                forwardCapturedDictation(flushed)
-            }
-            if (!silenced && tracker.hasPending()) {
-                scheduleIdleFlush()
+            try {
+                if (intent?.action != RecordingForegroundService.ACTION_MIC_SILENCE_STATE) return
+                if (!::tracker.isInitialized) return
+                val recording = intent.getBooleanExtra(RecordingForegroundService.EXTRA_RECORDING, false)
+                val silenced = intent.getBooleanExtra(RecordingForegroundService.EXTRA_SILENCED, false)
+                val enabled = intent.getBooleanExtra(RecordingForegroundService.EXTRA_CAPTURE_DICTATION, true)
+                val nowMs = intent.getLongExtra(RecordingForegroundService.EXTRA_TIMESTAMP_MS, System.currentTimeMillis())
+                val flushed = tracker.updateMicState(recording, silenced, enabled, nowMs)
+                if (flushed != null) {
+                    forwardCapturedDictation(flushed)
+                }
+                if (!silenced && tracker.hasPending()) {
+                    scheduleIdleFlush()
+                }
+            } catch (t: Throwable) {
+                AppDebugLog.recordProcessDiag("SHORTCUT", "micStateReceiver error", t)
             }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        tracker = DictationCaptureTracker(selfPackage = packageName)
-        registerMicStateReceiver()
-        KeepAliveService.start(applicationContext)
-        RecordingForegroundService.syncConfig(applicationContext)
-
-        val now = System.currentTimeMillis()
-        if (now - lastTriggerAt > 1500L) {
-            lastTriggerAt = now
-            toggledOnByConnect = true
-            RecordingForegroundService.start(applicationContext, vibrate = true)
+        try {
+            tracker = DictationCaptureTracker(selfPackage = packageName)
+            registerMicStateReceiver()
+            runCatching {
+                val req = Intent(RecordingForegroundService.ACTION_REQUEST_MIC_STATE).apply {
+                    setPackage(packageName)
+                }
+                sendBroadcast(req)
+            }
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onServiceConnected")
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onServiceConnected error", t)
         }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        mainHandler.removeCallbacks(idleFlushRunnable)
-        if (::tracker.isInitialized) {
-            tracker.flushPending(System.currentTimeMillis())?.let { forwardCapturedDictation(it) }
-        }
-        unregisterMicStateReceiver()
-        // When user toggles OFF via the system 3s Volume+ & Volume- shortcut, cleanly stop recording
-        if (toggledOnByConnect) {
-            toggledOnByConnect = false
-            RecordingForegroundService.stop(applicationContext, vibrate = true)
+        try {
+            mainHandler.removeCallbacks(idleFlushRunnable)
+            if (::tracker.isInitialized) {
+                tracker.flushPending(System.currentTimeMillis())?.let { forwardCapturedDictation(it) }
+            }
+            unregisterMicStateReceiver()
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onUnbind")
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onUnbind error", t)
         }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(idleFlushRunnable)
-        unregisterMicStateReceiver()
+        try {
+            mainHandler.removeCallbacks(idleFlushRunnable)
+            unregisterMicStateReceiver()
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onDestroy")
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onDestroy error", t)
+        }
         super.onDestroy()
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        val code = event.keyCode
-        if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
-            return false
-        }
-        val now = System.currentTimeMillis()
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            // Ignore OS auto-repeat events while holding a volume key so timestamps stay accurate
-            if (event.repeatCount > 0) return false
-            if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = now
-            if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = now
-            if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 500L) {
-                if (now - lastTriggerAt > 600L) {
-                    lastTriggerAt = now
-                    volUpDownAt = 0L
-                    volDownDownAt = 0L
-                    RecordingForegroundService.toggle(applicationContext, vibrate = true)
-                    return true
-                }
+        return try {
+            val code = event.keyCode
+            if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
+                return false
             }
-        } else if (event.action == KeyEvent.ACTION_UP) {
-            if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = 0L
-            if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = 0L
+            val now = System.currentTimeMillis()
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                // Ignore OS auto-repeat events while holding a volume key so timestamps stay accurate
+                if (event.repeatCount > 0) return false
+                if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = now
+                if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = now
+                if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 500L) {
+                    if (now - lastTriggerAt > 600L) {
+                        lastTriggerAt = now
+                        volUpDownAt = 0L
+                        volDownDownAt = 0L
+                        RecordingForegroundService.toggle(applicationContext, vibrate = true)
+                        return true
+                    }
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = 0L
+                if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = 0L
+            }
+            false
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onKeyEvent error", t)
+            false
         }
-        return false
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || !::tracker.isInitialized) return
-        val nowMs = System.currentTimeMillis()
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                // Fast-path exit: do nothing when not in a mic-silence dictation window and no burst pending
-                if (!tracker.hasPending() && !tracker.isCaptureWindowOpen(nowMs)) return
+        try {
+            if (event == null || !::tracker.isInitialized) return
+            val nowMs = System.currentTimeMillis()
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                    // Fast-path exit: do nothing when not in a mic-silence dictation window and no burst pending
+                    if (!tracker.hasPending() && !tracker.isCaptureWindowOpen(nowMs)) return
 
-                val isPwd = event.isPassword || runCatching {
-                    val src = event.source
-                    val pwd = src?.isPassword == true
-                    @Suppress("DEPRECATION")
-                    src?.recycle()
-                    pwd
-                }.getOrDefault(false)
+                    val isPwd = event.isPassword || runCatching {
+                        val src = event.source
+                        val pwd = src?.isPassword == true
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            @Suppress("DEPRECATION")
+                            src?.recycle()
+                        }
+                        pwd
+                    }.getOrDefault(false)
 
-                val pkg = event.packageName?.toString().orEmpty()
-                val before = event.beforeText?.toString().orEmpty()
-                val after = event.text?.joinToString("")?.toString().orEmpty()
-                val flushed = tracker.onTextChanged(
-                    sourcePackage = pkg,
-                    beforeText = before,
-                    afterText = after,
-                    isPassword = isPwd,
-                    nowMs = nowMs
-                )
-                if (flushed != null) {
-                    forwardCapturedDictation(flushed)
+                    val pkg = event.packageName?.toString().orEmpty()
+                    val before = event.beforeText?.toString().orEmpty()
+                    val after = event.text?.joinToString("")?.toString().orEmpty()
+                    val flushed = tracker.onTextChanged(
+                        sourcePackage = pkg,
+                        beforeText = before,
+                        afterText = after,
+                        isPassword = isPwd,
+                        nowMs = nowMs
+                    )
+                    if (flushed != null) {
+                        forwardCapturedDictation(flushed)
+                    }
+                    if (tracker.hasPending()) {
+                        scheduleIdleFlush()
+                    }
                 }
-                if (tracker.hasPending()) {
-                    scheduleIdleFlush()
+                AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                    if (tracker.hasPending()) {
+                        tracker.onFocusChanged(nowMs)?.let { forwardCapturedDictation(it) }
+                    }
                 }
             }
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                if (tracker.hasPending()) {
-                    tracker.onFocusChanged(nowMs)?.let { forwardCapturedDictation(it) }
-                }
-            }
+        } catch (t: Throwable) {
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onAccessibilityEvent error", t)
         }
     }
 

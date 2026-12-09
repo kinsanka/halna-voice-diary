@@ -613,7 +613,7 @@ fun SettingsSheet(
 
                     ListItem(
                         headlineContent = { Text("常驻后台保活（防杀无障碍）") },
-                        supportingContent = { Text("在独立轻量进程挂静音前台服务，防止 ColorOS 冻结音量键快捷键") },
+                        supportingContent = { Text("在主进程挂低优先级静音通知并定时同步使用时长（无障碍服务已独立隔离运行，不再受此开关影响）") },
                         trailingContent = {
                             Switch(
                                 checked = keepAlive,
@@ -725,7 +725,7 @@ fun SettingsSheet(
                     }
 
                     Text(
-                        text = "提示：推荐在系统「无障碍 → 声记」开启下方的「快捷方式 → 按住音量键（3 秒）」；并在 ColorOS 后台管理开启「允许完全后台行为 / 自启动」，彻底防杀。",
+                        text = "提示：保持系统「无障碍 → 声记」常开即可随时同时按「音量+ 与 音量-」开关录音并自动补录语音输入；建议在 ColorOS 后台管理开启「允许自启动 / 允许完全后台行为」。",
                         style = MaterialTheme.typography.bodySmall
                     )
 

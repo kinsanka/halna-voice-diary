@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.halna.voicediary.MainActivity
 import com.halna.voicediary.R
+import com.halna.voicediary.data.AppDebugLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,10 +28,9 @@ import java.time.LocalTime
 import java.time.ZoneId
 
 /**
- * Ultra-lightweight resident foreground service in the isolated `:shortcut` process.
- * Keeps the `:shortcut` process in foreground OOM priority so ColorOS / OEM task killers
- * do not freeze or disable the Volume+ / Volume- AccessibilityService when switching apps
- * or locking the screen. Also triggers a lightweight 15-minute daytime usage-stats sync.
+ * Ultra-lightweight resident foreground service running in the main process.
+ * Displays a low-priority silent notification when enabled and triggers lightweight
+ * daytime usage-stats sync pings without sharing a process with AccessibilityService.
  */
 class KeepAliveService : Service() {
 
@@ -51,7 +51,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
             usagePingJob?.cancel()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -64,7 +64,7 @@ class KeepAliveService : Service() {
         }
 
         val notif = buildNotification()
-        runCatching {
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -74,9 +74,14 @@ class KeepAliveService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notif)
             }
+        } catch (e: Exception) {
+            AppDebugLog.w("KEEPALIVE", "后台保活前台服务启动受限，已安全退出：${e.message}")
+            AppDebugLog.recordProcessDiag("MAIN", "KeepAliveService startForeground failed", e)
+            stopSelf()
+            return START_NOT_STICKY
         }
         startUsagePingLoop()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startUsagePingLoop() {
@@ -153,7 +158,11 @@ class KeepAliveService : Service() {
             val intent = Intent(context, KeepAliveService::class.java).apply {
                 action = ACTION_START
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { e ->
+                AppDebugLog.w("KEEPALIVE", "启动常驻保活失败：${e.message}")
+            }
         }
 
         fun stop(context: Context) {
