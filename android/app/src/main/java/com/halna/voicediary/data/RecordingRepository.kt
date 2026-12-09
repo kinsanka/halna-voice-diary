@@ -34,6 +34,7 @@ class RecordingRepository(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val encodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val uploadMutex = Mutex()
+    private val telemetryMutex = Mutex()
     private val inFlightTempFiles = Collections.synchronizedSet(mutableSetOf<String>())
     private val isoFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.of("Asia/Shanghai"))
 
@@ -355,35 +356,27 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    fun triggerSync() {
+    fun triggerSync(manual: Boolean = false) {
         scope.launch {
-            syncPendingAndRefresh()
+            syncPendingAndRefresh(forceTelemetry = manual)
         }
     }
 
-    suspend fun syncPendingAndRefresh() {
+    suspend fun syncPendingAndRefresh(forceTelemetry: Boolean = false) {
         if (_isSyncing.value) return
         _isSyncing.value = true
         try {
-            // Stagger non-urgent background calls slightly so strict reverse-proxy CC limiters
-            // don't see 5 simultaneous requests in the same millisecond on app open.
-            scope.launch {
-                delay(250L)
-                refreshHealth()
+            val nowMs = System.currentTimeMillis()
+            if (forceTelemetry || (nowMs - lastHealthCheckMs) >= 2 * 60 * 1000L) {
+                lastHealthCheckMs = nowMs
+                scope.launch {
+                    delay(200L)
+                    refreshHealth()
+                }
             }
             if (!prefs.isServerConfigured()) {
                 reloadFromDb()
                 return
-            }
-            scope.launch {
-                delay(500L)
-                refreshCoachOverview()
-            }
-            scope.launch {
-                delay(950L)
-                syncUsageSnapshotInternal()
-                delay(400L)
-                syncLifeTelemetryInternal()
             }
 
             // 1) Fast-path: fetch the newest 50 items first and render IMMEDIATELY in RAM
@@ -425,7 +418,7 @@ class RecordingRepository(context: Context) {
                 db.upsertBatch(mergedFirst, staleClientIds)
             }
 
-            // 2) Upload any local pending / failed-upload items (audio or text-only voice dictations)
+            // 2) Voice/dictation uploads ALWAYS run FIRST with zero background telemetry contention!
             val localItems = db.listAll()
             for (item in localItems) {
                 val needsUpload = item.status == RecordingEntry.STATUS_LOCAL_PENDING ||
@@ -476,6 +469,11 @@ class RecordingRepository(context: Context) {
 
             // 4) Free phone storage by deleting local .vdenc files already confirmed on server
             pruneUploadedLocalAudio()
+
+            // 5) ONLY AFTER voice uploads finish, run unified 5-min telemetry (location/weather/health/usage)
+            scope.launch {
+                syncAllTelemetryIfDue(force = forceTelemetry)
+            }
         } finally {
             _isSyncing.value = false
         }
@@ -520,6 +518,12 @@ class RecordingRepository(context: Context) {
     }
 
     @Volatile
+    private var lastHealthCheckMs: Long = 0L
+
+    @Volatile
+    private var lastTelemetryCollectMs: Long = 0L
+
+    @Volatile
     private var lastUsageUploadSig: String = ""
 
     @Volatile
@@ -531,23 +535,53 @@ class RecordingRepository(context: Context) {
     @Volatile
     private var lastLifeUploadMs: Long = 0L
 
+    companion object {
+        private const val TELEMETRY_COOLDOWN_MS = 5 * 60 * 1000L // 5-minute minimum cadence for location/weather/health/usage
+    }
+
     fun triggerUsageSync() {
         scope.launch {
-            syncUsageSnapshotInternal(forceUpload = false)
-            syncLifeTelemetryInternal(forceFreshGps = false)
+            syncAllTelemetryIfDue(force = false)
         }
     }
 
     fun triggerCoachRefresh() {
         scope.launch {
-            syncUsageSnapshotInternal(forceUpload = false)
-            refreshCoachOverview()
+            syncAllTelemetryIfDue(force = false)
         }
     }
 
     fun triggerLifeSync(forceFreshGps: Boolean = false) {
         scope.launch {
-            syncLifeTelemetryInternal(forceFreshGps = forceFreshGps)
+            syncAllTelemetryIfDue(force = forceFreshGps)
+        }
+    }
+
+    /**
+     * Unified 5-minute telemetry collector for location + weather + health + app usage + coach tasks.
+     * - Strictly rate-limited to once every 5 minutes unless [force] is true (manual refresh tap)
+     * - Automatically yields whenever an audio upload is active so telemetry NEVER competes with voice uploads
+     */
+    private suspend fun syncAllTelemetryIfDue(force: Boolean = false) {
+        if (!force) {
+            if (uploadMutex.isLocked) return
+            val elapsed = System.currentTimeMillis() - lastTelemetryCollectMs
+            if (elapsed < TELEMETRY_COOLDOWN_MS && _lifeOverview.value.currentLocation != null) {
+                return
+            }
+        }
+        telemetryMutex.withLock {
+            val nowMs = System.currentTimeMillis()
+            if (!force) {
+                if (uploadMutex.isLocked) return@withLock
+                if (nowMs - lastTelemetryCollectMs < TELEMETRY_COOLDOWN_MS && _lifeOverview.value.currentLocation != null) {
+                    return@withLock
+                }
+            }
+            lastTelemetryCollectMs = nowMs
+            syncUsageSnapshotInternal(forceUpload = force)
+            refreshCoachOverview()
+            syncLifeTelemetryInternal(forceFreshGps = force)
         }
     }
 
@@ -563,9 +597,10 @@ class RecordingRepository(context: Context) {
             AppDebugLog.e("LIFE", "健康数据采集异常", e)
         }.getOrNull()
         if (loc != null || health != null) {
+            val usageMin = _coachOverview.value.usageToday?.totalMinutes
             AppDebugLog.i(
                 "LIFE",
-                "采集状态：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m"
+                "合并采集(5m节流)：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m · 时长=${usageMin ?: "-"}m"
             )
         }
 

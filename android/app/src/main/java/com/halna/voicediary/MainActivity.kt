@@ -152,7 +152,7 @@ class MainActivity : ComponentActivity() {
                     onRequestActivityPermission = { requestActivityPermission() },
                     onRequestHealthConnect = { requestHealthConnectPermissions() },
                     onOpenHealthConnectSettings = { HealthDataCollector.openHealthConnectSettings(this) },
-                    onRefresh = { repo.triggerSync() },
+                    onRefresh = { repo.triggerSync(manual = true) },
                     onRefreshCoach = { repo.triggerCoachRefresh() },
                     onRefreshLife = { forceGps -> repo.triggerLifeSync(forceFreshGps = forceGps) },
                     onSavePlace = { cat, name -> repo.saveCurrentPlace(cat, name) },
