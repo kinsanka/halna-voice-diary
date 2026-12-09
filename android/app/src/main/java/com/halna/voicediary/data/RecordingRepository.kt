@@ -49,6 +49,16 @@ class RecordingRepository(context: Context) {
     private val _lifeOverview = MutableStateFlow(LifeOverview())
     val lifeOverview: StateFlow<LifeOverview> = _lifeOverview.asStateFlow()
 
+    /** Live upload progress (0f..1f) keyed by clientId while uploading audio or resubmitting. */
+    private val _uploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val uploadProgress: StateFlow<Map<String, Float>> = _uploadProgress.asStateFlow()
+
+    private fun setUploadProgress(clientId: String, progress: Float?) {
+        val next = _uploadProgress.value.toMutableMap()
+        if (progress == null) next.remove(clientId) else next[clientId] = progress.coerceIn(0f, 1f)
+        _uploadProgress.value = next
+    }
+
     init {
         scope.launch {
             reloadFromDbFast()
@@ -294,6 +304,7 @@ class RecordingRepository(context: Context) {
         val item = db.findByClientId(clientId) ?: return
         if (item.transcript.isBlank() || !prefs.isServerConfigured()) return
         try {
+            setUploadProgress(item.clientId, 0.25f)
             db.upsert(item.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
             reloadFromDb()
             val derivedApp = sourceApp.ifBlank {
@@ -307,6 +318,7 @@ class RecordingRepository(context: Context) {
                 sourceApp = derivedApp,
                 sourcePackage = sourcePackage
             )
+            setUploadProgress(item.clientId, 1.0f)
             // If server merged this dictation into an earlier text-only window, drop the temporary local row
             if (remote.clientId != item.clientId) {
                 db.deleteByClientId(item.clientId)
@@ -334,6 +346,8 @@ class RecordingRepository(context: Context) {
                 )
             )
             reloadFromDb()
+        } finally {
+            setUploadProgress(item.clientId, null)
         }
     }
 
@@ -677,16 +691,20 @@ class RecordingRepository(context: Context) {
         val encFile = File(path)
         if (!encFile.exists()) return
 
+        setUploadProgress(clientId, 0.05f)
         db.upsert(current.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
         reloadFromDb()
 
         try {
             val plainAudio = VaultCrypto.decryptBytes(encFile.readBytes())
             val uploaded = try {
-                api.uploadRecording(current, plainAudio)
+                api.uploadRecording(current, plainAudio) { pct ->
+                    setUploadProgress(clientId, pct)
+                }
             } finally {
                 plainAudio.fill(0)
             }
+            setUploadProgress(clientId, 1.0f)
             val merged = uploaded.copy(localEncPath = current.localEncPath, createdAtMs = current.createdAtMs)
             db.upsert(merged)
             reloadFromDb()
@@ -704,6 +722,8 @@ class RecordingRepository(context: Context) {
                 )
             )
             reloadFromDb()
+        } finally {
+            setUploadProgress(clientId, null)
         }
     }
 
@@ -750,15 +770,27 @@ class RecordingRepository(context: Context) {
                     uploadSingle(entry.clientId)
                 }
             } else if (prefs.isServerConfigured()) {
-                runCatching {
+                // Immediately show uploading/resubmitting progress bar in UI
+                setUploadProgress(entry.clientId, 0.25f)
+                db.upsert(entry.copy(status = RecordingEntry.STATUS_UPLOADING, errorMessage = null))
+                reloadFromDb()
+                try {
                     val updated = api.retryRecording(entry.serverId)
+                    setUploadProgress(entry.clientId, 1.0f)
                     db.upsert(updated.copy(localEncPath = entry.localEncPath, createdAtMs = entry.createdAtMs))
                     reloadFromDb()
                     pollUntilSettled(entry.clientId, entry.serverId)
-                }.onFailure { err ->
+                } catch (err: Exception) {
                     AppDebugLog.e("SYNC", "服务端重试失败：${entry.serverId}", err)
-                    db.upsert(entry.copy(errorMessage = "${err.javaClass.simpleName}: ${err.message ?: "重试失败"}"))
+                    db.upsert(
+                        entry.copy(
+                            status = RecordingEntry.STATUS_FAILED,
+                            errorMessage = "${err.javaClass.simpleName}: ${err.message ?: "重试失败"}"
+                        )
+                    )
                     reloadFromDb()
+                } finally {
+                    setUploadProgress(entry.clientId, null)
                 }
             }
         }

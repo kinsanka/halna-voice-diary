@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                 val coachOverview by repo.coachOverview.collectAsState()
                 val lifeOverview by repo.lifeOverview.collectAsState()
                 val playbackState by player.state.collectAsState()
+                val uploadProgress by repo.uploadProgress.collectAsState()
                 val health by repo.health.collectAsState()
                 val isSyncing by repo.isSyncing.collectAsState()
                 val isServerConfigured by repo.prefs.isServerConfiguredFlow.collectAsState()
@@ -120,6 +121,7 @@ class MainActivity : ComponentActivity() {
                     coachOverview = coachOverview,
                     lifeOverview = lifeOverview,
                     playbackState = playbackState,
+                    uploadProgress = uploadProgress,
                     health = health,
                     isSyncing = isSyncing,
                     hasMicPermission = hasMicPermission,
@@ -172,6 +174,7 @@ class MainActivity : ComponentActivity() {
                     RecordingDetailSheet(
                         entry = selectedEntry,
                         playbackState = playbackState,
+                        uploadProgress = uploadProgress[selectedEntry.clientId],
                         onDismiss = { selectedClientId = null },
                         onTogglePlay = { player.togglePlay(selectedEntry) },
                         onSeek = { ms -> player.seekTo(ms) },

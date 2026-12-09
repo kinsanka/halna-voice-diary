@@ -1,7 +1,11 @@
 package com.halna.voicediary.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,6 +96,7 @@ fun HomeScreen(
     coachOverview: CoachOverview,
     lifeOverview: LifeOverview = LifeOverview(),
     playbackState: PlaybackUiState,
+    uploadProgress: Map<String, Float> = emptyMap(),
     health: HealthStatus?,
     isSyncing: Boolean,
     hasMicPermission: Boolean,
@@ -140,10 +145,25 @@ fun HomeScreen(
 
     // Track user overrides for day collapse/expand state (key = dayGroup.key)
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
+    val pendingEntries = remember(recordings) {
+        recordings.filter { it.status == RecordingEntry.STATUS_LOCAL_PENDING }
+    }
+    val uploadingEntries = remember(recordings, uploadProgress) {
+        recordings.filter { it.status == RecordingEntry.STATUS_UPLOADING || uploadProgress.containsKey(it.clientId) }
+    }
+    val transcribingEntries = remember(recordings) {
+        recordings.filter {
+            it.status == RecordingEntry.STATUS_QUEUED ||
+                it.status == RecordingEntry.STATUS_TRANSCRIBING ||
+                it.status == RecordingEntry.STATUS_PENDING_KEY ||
+                (it.status == RecordingEntry.STATUS_COMPLETED && !it.diarySynced)
+        }
+    }
     val failedEntries = remember(recordings) {
         recordings.filter { it.status == RecordingEntry.STATUS_FAILED }
     }
-    var failedListExpanded by remember { mutableStateOf(false) }
+    var showStatusTable by remember { mutableStateOf(false) }
+    var selectedStatusTab by remember { mutableIntStateOf(3) } // 0=待上传, 1=上传中, 2=转写中, 3=失败
 
     // Week view state
     var activeWeekStart by remember { mutableStateOf(startOfWeekMonday(today)) }
@@ -454,10 +474,11 @@ fun HomeScreen(
                         }
                     }
 
-                    if (viewMode == 0 && dayGroups.size >= 2) {
+                    if (viewMode == 0 && recordings.isNotEmpty()) {
                         val allExpanded = dayGroups.indices.all { idx ->
                             isDayExpanded(dayGroups[idx].key, defaultExpanded = idx == 0)
                         }
+                        val activeIssueCount = pendingEntries.size + uploadingEntries.size + transcribingEntries.size + failedEntries.size
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -469,37 +490,75 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(start = 4.dp)
                             )
-                            TextButton(
-                                onClick = {
-                                    val target = !allExpanded
-                                    dayGroups.forEach { expandedOverrides[it.key] = target }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Text(
-                                    text = if (allExpanded) "全部折叠" else "全部展开",
-                                    style = MaterialTheme.typography.labelMedium
-                                )
+                                TextButton(
+                                    onClick = {
+                                        if (!showStatusTable) {
+                                            selectedStatusTab = when {
+                                                uploadingEntries.isNotEmpty() -> 1
+                                                failedEntries.isNotEmpty() -> 3
+                                                transcribingEntries.isNotEmpty() -> 2
+                                                pendingEntries.isNotEmpty() -> 0
+                                                else -> selectedStatusTab
+                                            }
+                                        }
+                                        showStatusTable = !showStatusTable
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            showStatusTable -> "返回时间轴"
+                                            activeIssueCount > 0 -> "状态表 ($activeIssueCount)"
+                                            else -> "状态表"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (!showStatusTable && failedEntries.isNotEmpty()) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    )
+                                }
+                                if (!showStatusTable && dayGroups.size >= 2) {
+                                    TextButton(
+                                        onClick = {
+                                            val target = !allExpanded
+                                            dayGroups.forEach { expandedOverrides[it.key] = target }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (allExpanded) "全部折叠" else "全部展开",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (failedEntries.isNotEmpty()) {
-                item(key = "failed_recordings_dropdown") {
-                    FailedRecordingsDropdownCard(
+            if (viewMode == 0 && showStatusTable) {
+                item(key = "four_status_table") {
+                    FourStatusTableCard(
+                        selectedTab = selectedStatusTab,
+                        onSelectTab = { selectedStatusTab = it },
+                        pendingEntries = pendingEntries,
+                        uploadingEntries = uploadingEntries,
+                        transcribingEntries = transcribingEntries,
                         failedEntries = failedEntries,
-                        expanded = failedListExpanded,
-                        onToggleExpand = { failedListExpanded = !failedListExpanded },
+                        uploadProgress = uploadProgress,
                         onSelectEntry = onSelectRecording,
                         onRetryEntry = onRetryRecording,
-                        onRetryAll = { failedEntries.forEach(onRetryRecording) }
+                        onRetryAll = { entries -> entries.forEach(onRetryRecording) }
                     )
                 }
-            }
-
-            when (viewMode) {
+            } else when (viewMode) {
                 0 -> {
                     // 按天折叠视图
                     if (dayGroups.isEmpty()) {
@@ -521,6 +580,7 @@ fun HomeScreen(
                                     RecordingHistoryCard(
                                         entry = entry,
                                         playbackState = playbackState,
+                                        uploadProgress = uploadProgress[entry.clientId],
                                         onClick = { onSelectRecording(entry) },
                                         onTogglePlay = { onTogglePlay(entry) }
                                     )
@@ -594,6 +654,7 @@ fun HomeScreen(
                                     RecordingHistoryCard(
                                         entry = entry,
                                         playbackState = playbackState,
+                                        uploadProgress = uploadProgress[entry.clientId],
                                         onClick = { onSelectRecording(entry) },
                                         onTogglePlay = { onTogglePlay(entry) }
                                     )
@@ -666,6 +727,7 @@ fun HomeScreen(
                                     RecordingHistoryCard(
                                         entry = entry,
                                         playbackState = playbackState,
+                                        uploadProgress = uploadProgress[entry.clientId],
                                         onClick = { onSelectRecording(entry) },
                                         onTogglePlay = { onTogglePlay(entry) }
                                     )
@@ -877,6 +939,7 @@ private fun LiveRecorderHeroCard(
 private fun RecordingHistoryCard(
     entry: RecordingEntry,
     playbackState: PlaybackUiState,
+    uploadProgress: Float? = null,
     onClick: () -> Unit,
     onTogglePlay: () -> Unit
 ) {
@@ -960,6 +1023,43 @@ private fun RecordingHistoryCard(
                 overflow = TextOverflow.Ellipsis
             )
 
+            val isCardUploading = entry.status == RecordingEntry.STATUS_UPLOADING || uploadProgress != null
+            val isCardTranscribing = entry.status == RecordingEntry.STATUS_QUEUED || entry.status == RecordingEntry.STATUS_TRANSCRIBING
+            if (isCardUploading || isCardTranscribing) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isCardUploading) "上传中…" else "转写中…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isCardUploading) StageYellow else StageGreen
+                        )
+                        if (isCardUploading && uploadProgress != null) {
+                            Text(
+                                text = "${(uploadProgress * 100).toInt().coerceIn(1, 100)}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = StageYellow
+                            )
+                        }
+                    }
+                    if (isCardUploading && uploadProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { uploadProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = StageYellow
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (isCardUploading) StageYellow else StageGreen
+                        )
+                    }
+                }
+            }
+
             if (entry.transcript.isNotBlank()) {
                 Text(
                     text = entry.transcript,
@@ -1016,134 +1116,228 @@ private fun MetaTag(text: String) {
 }
 
 @Composable
-private fun FailedRecordingsDropdownCard(
+private fun FourStatusTableCard(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    pendingEntries: List<RecordingEntry>,
+    uploadingEntries: List<RecordingEntry>,
+    transcribingEntries: List<RecordingEntry>,
     failedEntries: List<RecordingEntry>,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
+    uploadProgress: Map<String, Float>,
     onSelectEntry: (RecordingEntry) -> Unit,
     onRetryEntry: (RecordingEntry) -> Unit,
-    onRetryAll: () -> Unit
+    onRetryAll: (List<RecordingEntry>) -> Unit
 ) {
+    val tabs = listOf(
+        Triple("待上传", StageGray, pendingEntries),
+        Triple("上传中", StageYellow, uploadingEntries),
+        Triple("转写中", StageGreen, transcribingEntries),
+        Triple("失败", StageRed, failedEntries)
+    )
+    val currentEntries = tabs.getOrNull(selectedTab)?.third ?: emptyList()
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 4-status tab selector row
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleExpand)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column {
-                        Text(
-                            text = "转写失败共 ${failedEntries.size} 段",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "后台每 30 分钟自动重提 · 点击${if (expanded) "收起" else "展开"}时间段列表",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                tabs.forEachIndexed { idx, (label, dotColor, list) ->
+                    val isSelected = selectedTab == idx
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onSelectTab(idx) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        border = if (isSelected) {
+                            BorderStroke(1.dp, dotColor.copy(alpha = 0.7f))
+                        } else null
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                Text(
+                                    text = list.size.toString(),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = if (list.isNotEmpty()) dotColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "收起" else "展开",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
+            if (selectedTab == 3 && failedEntries.isNotEmpty()) {
+                Text(
+                    text = "后端每 30 分钟会自动重提失败录音；也可点下方按钮立即重提。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            if (expanded) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                Column(
+            if (currentEntries.isEmpty()) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(vertical = 22.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    failedEntries.forEachIndexed { idx, item ->
-                        Row(
+                    Text(
+                        text = when (selectedTab) {
+                            0 -> "当前没有待上传的本地录音"
+                            1 -> "当前没有正在上传的记录"
+                            2 -> "当前没有正在转写的记录"
+                            else -> "当前没有转写失败的记录"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    currentEntries.forEachIndexed { idx, item ->
+                        val prog = uploadProgress[item.clientId]
+                        val isUploadingItem = item.status == RecordingEntry.STATUS_UPLOADING || prog != null
+                        val isTranscribingItem = item.status == RecordingEntry.STATUS_QUEUED || item.status == RecordingEntry.STATUS_TRANSCRIBING
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onSelectEntry(item) }
                                 .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                val dateLabel = formatDateKey(item.startedAt)
-                                val timeRange = formatTimeRange(item.startedAt, item.endedAt)
-                                val dur = formatDurationMs(item.durationMs)
-                                Text(
-                                    text = "$dateLabel  $timeRange  ($dur)",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val errHint = item.errorMessage
-                                    ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-                                    ?.let { ErrorTranslator.toFriendlyMessage(it) }
-                                    ?: "等待下一次自动重提"
-                                Text(
-                                    text = errHint,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    val dateLabel = formatDateKey(item.startedAt)
+                                    val timeRange = formatTimeRange(item.startedAt, item.endedAt)
+                                    val dur = formatDurationMs(item.durationMs)
+                                    Text(
+                                        text = "$dateLabel  $timeRange  ($dur)",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val subText = when {
+                                        isUploadingItem -> if (prog != null) "正在加密上传 ${(prog * 100).toInt().coerceIn(1, 100)}%…" else "正在加密上传…"
+                                        isTranscribingItem -> "已上传到电脑 · 正在排队/转写…"
+                                        selectedTab == 0 -> "已硬件加密存本地 · 等待上传"
+                                        else -> item.errorMessage
+                                            ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                                            ?.let { ErrorTranslator.toFriendlyMessage(it) }
+                                            ?: "等待下一次自动重提"
+                                    }
+                                    Text(
+                                        text = subText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isUploadingItem) StageYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (selectedTab == 0 || selectedTab == 3) {
+                                    TextButton(
+                                        onClick = { onRetryEntry(item) },
+                                        enabled = !isUploadingItem,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (selectedTab == 0) "上传" else "重新上传",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
                             }
-                            TextButton(
-                                onClick = { onRetryEntry(item) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                            ) {
-                                Text("重提", style = MaterialTheme.typography.labelMedium)
+                            if (isUploadingItem) {
+                                if (prog != null) {
+                                    LinearProgressIndicator(
+                                        progress = { prog.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = StageYellow
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = StageYellow
+                                    )
+                                }
+                            } else if (isTranscribingItem) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = StageGreen
+                                )
                             }
                         }
-                        if (idx < failedEntries.lastIndex) {
+                        if (idx < currentEntries.lastIndex) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        FilledTonalButton(
-                            onClick = onRetryAll,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    if ((selectedTab == 0 || selectedTab == 3) && currentEntries.size >= 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("全部立即重提 (${failedEntries.size})", style = MaterialTheme.typography.labelMedium)
+                            FilledTonalButton(
+                                onClick = { onRetryAll(currentEntries) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (selectedTab == 0) "全部立即上传 (${currentEntries.size})" else "全部重新上传 (${currentEntries.size})",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                     }
                 }

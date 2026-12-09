@@ -28,6 +28,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -58,6 +59,7 @@ import com.halna.voicediary.recording.PlaybackUiState
 fun RecordingDetailSheet(
     entry: RecordingEntry,
     playbackState: PlaybackUiState,
+    uploadProgress: Float? = null,
     onDismiss: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Int) -> Unit,
@@ -111,6 +113,56 @@ fun RecordingDetailSheet(
 
             // 4-step pipeline progress strip: 本地加密(灰) -> 加密上传(黄) -> 转写(绿) -> 已入日记(白)
             StatusPipelineStrip(entry)
+
+            // Live upload / transcription progress bar
+            val isUploadingNow = entry.status == RecordingEntry.STATUS_UPLOADING || uploadProgress != null
+            val isProcessingNow = entry.status == RecordingEntry.STATUS_QUEUED || entry.status == RecordingEntry.STATUS_TRANSCRIBING
+            if (isUploadingNow || isProcessingNow) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isUploadingNow) "正在加密上传…" else "已上传 · 正在转写处理…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isUploadingNow) StageYellow else StageGreen,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (isUploadingNow && uploadProgress != null) {
+                                Text(
+                                    text = "${(uploadProgress * 100).toInt().coerceIn(1, 100)}%",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = StageYellow
+                                )
+                            }
+                        }
+                        if (isUploadingNow && uploadProgress != null) {
+                            LinearProgressIndicator(
+                                progress = { uploadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = StageYellow
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = if (isUploadingNow) StageYellow else StageGreen
+                            )
+                        }
+                    }
+                }
+            }
 
             val hasAudio = entry.fileSizeBytes > 0L || !entry.localEncPath.isNullOrBlank()
             if (hasAudio) {
@@ -362,11 +414,18 @@ fun RecordingDetailSheet(
                 if (entry.status != RecordingEntry.STATUS_COMPLETED || !entry.diarySynced) {
                     OutlinedButton(
                         onClick = onRetry,
+                        enabled = !isUploadingNow,
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("重新同步")
+                        Text(
+                            when {
+                                isUploadingNow -> "上传中…"
+                                entry.serverId == null -> "重新上传"
+                                else -> "重新提交"
+                            }
+                        )
                     }
                 }
             }

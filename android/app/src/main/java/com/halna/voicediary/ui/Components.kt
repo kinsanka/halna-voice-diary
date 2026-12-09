@@ -1,5 +1,6 @@
 package com.halna.voicediary.ui
 
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -7,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.halna.voicediary.data.RecordingEntry
@@ -119,117 +120,96 @@ fun LiveWaveformBars(
     }
 }
 
-private val StageGray = Color(0xFF9CA3AF)
-private val StageYellow = Color(0xFFFACC15)
-private val StageGreen = Color(0xFF22C55E)
-private val StageWhite = Color(0xFFFFFFFF)
-private val StageRed = Color(0xFFF87171)
-private val StageDotOff = Color(0x36FFFFFF)
+internal val StageGray = Color(0xFF9CA3AF)
+internal val StageYellow = Color(0xFFFACC15)
+internal val StageGreen = Color(0xFF22C55E)
+internal val StageWhite = Color(0xFFFFFFFF)
+internal val StageRed = Color(0xFFF87171)
+private val StageDotOffDark = Color(0x38FFFFFF)
+private val StageDotOffLight = Color(0x33000000)
 private val StagePillBg = Color(0xFF1B213B)
 private val StagePillBorder = Color(0x28FFFFFF)
 
 private data class PipelineVisual(
-    val dot1: Color,
-    val dot2: Color,
-    val dot3: Color,
-    val label: String,
-    val labelColor: Color,
-    val reachedStep: Int, // 1..4
+    val reachedStep: Int, // 1=本地加密, 2=上传中, 3=转写中, 4=已入日记
+    val activeStep: Int,  // which dot stretches vertically into a tall rounded dot
     val isFailed: Boolean = false
 )
 
 private fun resolvePipelineVisual(entry: RecordingEntry): PipelineVisual {
     return when {
         entry.diarySynced && entry.status == RecordingEntry.STATUS_COMPLETED -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageYellow,
-            dot3 = StageGreen,
-            label = "已入日记",
-            labelColor = StageWhite,
-            reachedStep = 4
+            reachedStep = 4,
+            activeStep = 4
         )
         entry.status == RecordingEntry.STATUS_COMPLETED -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageYellow,
-            dot3 = StageGreen,
-            label = "已转写",
-            labelColor = StageGreen,
-            reachedStep = 3
+            reachedStep = 3,
+            activeStep = 3
         )
         entry.status == RecordingEntry.STATUS_QUEUED || entry.status == RecordingEntry.STATUS_TRANSCRIBING -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageYellow,
-            dot3 = StageGreen,
-            label = "转写中",
-            labelColor = StageGreen,
-            reachedStep = 3
+            reachedStep = 3,
+            activeStep = 3
         )
         entry.status == RecordingEntry.STATUS_PENDING_KEY -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageYellow,
-            dot3 = StageDotOff,
-            label = "待配Key",
-            labelColor = StageYellow,
-            reachedStep = 2
+            reachedStep = 2,
+            activeStep = 2
         )
         entry.status == RecordingEntry.STATUS_UPLOADING -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageYellow,
-            dot3 = StageDotOff,
-            label = "加密上传",
-            labelColor = StageYellow,
-            reachedStep = 2
+            reachedStep = 2,
+            activeStep = 2
         )
         entry.status == RecordingEntry.STATUS_FAILED -> {
-            val uploaded = entry.serverId != null
+            val step = if (entry.serverId != null) 3 else 2
             PipelineVisual(
-                dot1 = StageGray,
-                dot2 = if (uploaded) StageYellow else StageRed,
-                dot3 = if (uploaded) StageRed else StageDotOff,
-                label = "失败",
-                labelColor = StageRed,
-                reachedStep = if (uploaded) 3 else 2,
+                reachedStep = step,
+                activeStep = step,
                 isFailed = true
             )
         }
         else -> PipelineVisual(
-            dot1 = StageGray,
-            dot2 = StageDotOff,
-            dot3 = StageDotOff,
-            label = "本地加密",
-            labelColor = StageGray,
-            reachedStep = 1
+            reachedStep = 1,
+            activeStep = 1
         )
     }
 }
 
 /**
- * Compact 3-dot + status badge progressing left-to-right:
- *   Gray (本地加密) -> Yellow (加密上传) -> Green (转写中) -> White (已入日记)
+ * Borderless 4-dot progression indicator (left -> right):
+ *   1: Gray (本地加密) -> 2: Yellow (上传中) -> 3: Green (转写中) -> 4: White (已入日记)
+ * The active step stretches vertically into a tall rounded pill dot (6x14dp); no outer border/box.
  */
 @Composable
 fun StatusPill(entry: RecordingEntry) {
     val vis = resolvePipelineVisual(entry)
-    Surface(
-        color = StagePillBg,
-        contentColor = vis.labelColor,
-        shape = RoundedCornerShape(100),
-        border = BorderStroke(0.75.dp, StagePillBorder)
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val dotOff = if (isDark) StageDotOffDark else StageDotOffLight
+    val whiteDot = if (isDark) StageWhite else Color(0xFF1E293B)
+    val colors = listOf(StageGray, StageYellow, StageGreen, whiteDot)
+
+    Row(
+        modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot1))
-            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot2))
-            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(vis.dot3))
-            Spacer(modifier = Modifier.width(2.dp))
-            Text(
-                text = vis.label,
-                style = MaterialTheme.typography.labelSmall,
-                color = vis.labelColor,
-                fontWeight = if (vis.reachedStep >= 4) FontWeight.SemiBold else FontWeight.Medium
+        for (step in 1..4) {
+            val isActive = vis.activeStep == step
+            val isFailedHere = vis.isFailed && isActive
+            val reached = vis.reachedStep >= step
+            val dotColor = when {
+                isFailedHere -> StageRed
+                reached -> colors[step - 1]
+                else -> dotOff
+            }
+            val dotHeight by animateDpAsState(
+                targetValue = if (isActive) 14.dp else 6.dp,
+                label = "status_dot_$step"
+            )
+            Box(
+                modifier = Modifier
+                    .width(6.dp)
+                    .height(dotHeight)
+                    .clip(RoundedCornerShape(100))
+                    .background(dotColor)
             )
         }
     }
@@ -262,12 +242,13 @@ fun StatusPipelineStrip(entry: RecordingEntry) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             steps.forEachIndexed { idx, (name, color, stepNum) ->
-                val isFailedHere = vis.isFailed && vis.reachedStep == stepNum
+                val isActive = vis.activeStep == stepNum
+                val isFailedHere = vis.isFailed && isActive
                 val reached = vis.reachedStep >= stepNum
                 val dotColor = when {
                     isFailedHere -> StageRed
                     reached -> color
-                    else -> StageDotOff
+                    else -> StageDotOffDark
                 }
                 val textColor = when {
                     isFailedHere -> StageRed
@@ -280,15 +261,16 @@ fun StatusPipelineStrip(entry: RecordingEntry) {
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (reached) 8.dp else 7.dp)
-                            .clip(CircleShape)
+                            .width(6.dp)
+                            .height(if (isActive) 14.dp else 7.dp)
+                            .clip(RoundedCornerShape(100))
                             .background(dotColor)
                     )
                     Text(
                         text = if (isFailedHere) "失败" else name,
                         style = MaterialTheme.typography.labelSmall,
                         color = textColor,
-                        fontWeight = if (vis.reachedStep == stepNum) FontWeight.SemiBold else FontWeight.Normal
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
                     )
                 }
                 if (idx < steps.lastIndex) {

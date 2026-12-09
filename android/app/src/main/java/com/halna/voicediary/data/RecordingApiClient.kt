@@ -7,11 +7,14 @@ import com.halna.voicediary.security.TransportCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -142,7 +145,37 @@ class ApiClient(private val prefs: SecurePrefs) {
         }
     }
 
-    suspend fun uploadRecording(entry: RecordingEntry, plainAudioBytes: ByteArray): RecordingEntry =
+    private class ProgressByteArrayBody(
+        private val data: ByteArray,
+        private val contentType: MediaType,
+        private val onProgress: ((Float) -> Unit)?
+    ) : RequestBody() {
+        override fun contentType(): MediaType = contentType
+        override fun contentLength(): Long = data.size.toLong()
+        override fun writeTo(sink: BufferedSink) {
+            val total = data.size.coerceAtLeast(1)
+            val chunk = 16 * 1024
+            var offset = 0
+            var lastReported = -1
+            onProgress?.invoke(0.05f)
+            while (offset < data.size) {
+                val len = minOf(chunk, data.size - offset)
+                sink.write(data, offset, len)
+                offset += len
+                val pct = (offset * 100) / total
+                if (pct != lastReported && (pct - lastReported >= 3 || offset >= data.size)) {
+                    lastReported = pct
+                    onProgress?.invoke((offset.toFloat() / total.toFloat()).coerceIn(0.05f, 0.98f))
+                }
+            }
+        }
+    }
+
+    suspend fun uploadRecording(
+        entry: RecordingEntry,
+        plainAudioBytes: ByteArray,
+        onProgress: ((Float) -> Unit)? = null
+    ): RecordingEntry =
         withContext(Dispatchers.IO) {
             withTransientRetry(maxAttempts = 2, backoffMs = 2000L) {
                 val encKey = activeEncKey()
@@ -163,9 +196,10 @@ class ApiClient(private val prefs: SecurePrefs) {
                     mediaType = "audio/mp4"
                 }
 
+                val fileBody = ProgressByteArrayBody(payloadBytes, mediaType.toMediaType(), onProgress)
                 val body = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
-                    .addFormDataPart("audio", filename, payloadBytes.toRequestBody(mediaType.toMediaType()))
+                    .addFormDataPart("audio", filename, fileBody)
                     .addFormDataPart("client_id", entry.clientId)
                     .addFormDataPart("started_at", entry.startedAt)
                     .addFormDataPart("ended_at", entry.endedAt)
