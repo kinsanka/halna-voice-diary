@@ -31,3 +31,4 @@ Thumbs.db
 *.swp
 *.bak*
 android/.kotlin/
+root-module/dist/

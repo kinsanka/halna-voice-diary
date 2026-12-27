@@ -159,6 +159,12 @@ class RecordingForegroundService : Service() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_RESUME_AFTER_KILL -> {
+                if (!isRecordingActive.get()) {
+                    startRecordingFlow(vibrate = false, isRecovery = true)
+                }
+                return START_NOT_STICKY
+            }
             else -> {
                 startRecordingFlow(vibrate = intent?.getBooleanExtra(EXTRA_VIBRATE, false) == true)
                 return START_NOT_STICKY
@@ -186,7 +192,7 @@ class RecordingForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startRecordingFlow(vibrate: Boolean) {
+    private fun startRecordingFlow(vibrate: Boolean, isRecovery: Boolean = false) {
         if (!isRecordingActive.compareAndSet(false, true)) return
         sessionToken.incrementAndGet()
         isStopping.set(false)
@@ -196,7 +202,10 @@ class RecordingForegroundService : Service() {
         captureThread = null
 
         try {
-            val notification = buildNotification("正在本地加密录音 · 无缝衔接 · 停止时自动保留")
+            val notification = buildNotification(
+                if (isRecovery) "Root 守护已自动续录 · 停止时自动保留"
+                else "正在本地加密录音 · 无缝衔接 · 停止时自动保留"
+            )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -211,7 +220,14 @@ class RecordingForegroundService : Service() {
             repo.recoverOrphanedPcmFilesAsync()
 
             val noiseMode = repo.prefs.noiseSuppressionMode
-            val ar = openAudioRecord(noiseMode)
+            val ar = try {
+                openAudioRecord(noiseMode)
+            } catch (e: Exception) {
+                if (!isRecovery) throw e
+                // Audio HAL may need a brief moment to release the killed session
+                runCatching { Thread.sleep(450L) }
+                openAudioRecord(noiseMode)
+            }
             audioRecord = ar
             trackedSessionId = ar.audioSessionId
             isMicSilenced = false
@@ -221,8 +237,13 @@ class RecordingForegroundService : Service() {
             registerMicStateRequestReceiver()
             acquireRecordingWakeLock()
             ar.startRecording()
+            RootWatchdogManager.markRecordingActive(this)
             broadcastMicState(recording = true, silenced = false)
-            AppDebugLog.i("REC", "开始加密录音 (sessionId=${ar.audioSessionId}, noiseMode=$noiseMode)")
+            if (isRecovery) {
+                AppDebugLog.w("REC", "检测到进程被系统查杀，Root 守护已自动恢复加密录音 (sessionId=${ar.audioSessionId})")
+            } else {
+                AppDebugLog.i("REC", "开始加密录音 (sessionId=${ar.audioSessionId}, noiseMode=$noiseMode)")
+            }
 
             val startHint = when (noiseMode) {
                 SecurePrefs.NOISE_MODE_STRONG -> "强降噪 · 无缝加密录音中"
@@ -245,6 +266,7 @@ class RecordingForegroundService : Service() {
             }
         } catch (e: Exception) {
             AppDebugLog.e("REC", "启动录音失败", e)
+            RootWatchdogManager.clearRecordingActive(this)
             isRecordingActive.set(false)
             stopAudioRecordHardware()
             RecordingStateHolder.resetStopped("无法启动录音：${e.message ?: "请检查麦克风权限"}")
@@ -734,6 +756,7 @@ class RecordingForegroundService : Service() {
 
     private fun stopAllAndShutdown(vibrate: Boolean, reason: String) {
         if (!isStopping.compareAndSet(false, true)) return
+        RootWatchdogManager.clearRecordingActive(this)
         val stoppingToken = sessionToken.get()
         manualSplitRequested = false
         stopAudioRecordHardware()
@@ -860,6 +883,7 @@ class RecordingForegroundService : Service() {
         const val ACTION_START = "com.halna.voicediary.action.START"
         const val ACTION_STOP = "com.halna.voicediary.action.STOP"
         const val ACTION_TOGGLE = "com.halna.voicediary.action.TOGGLE"
+        const val ACTION_RESUME_AFTER_KILL = "com.halna.voicediary.action.RESUME_AFTER_KILL"
         const val ACTION_SPLIT_NOW = "com.halna.voicediary.action.SPLIT_NOW"
         const val ACTION_CAPTURE_DICTATION = "com.halna.voicediary.action.CAPTURE_DICTATION"
         const val ACTION_SYNC_CONFIG = "com.halna.voicediary.action.SYNC_CONFIG"

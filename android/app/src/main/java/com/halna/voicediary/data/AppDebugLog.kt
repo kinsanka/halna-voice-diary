@@ -49,6 +49,9 @@ object AppDebugLog {
     @Volatile
     private var diagFile: File? = null
 
+    @Volatile
+    private var appFilesDir: File? = null
+
     private val _entries = MutableStateFlow<List<DebugLogEntry>>(emptyList())
     val entries: StateFlow<List<DebugLogEntry>> = _entries.asStateFlow()
 
@@ -73,7 +76,9 @@ object AppDebugLog {
     }
 
     fun attachContext(context: Context) {
-        diagFile = File(context.applicationContext.filesDir, "process_diag.log")
+        val dir = context.applicationContext.filesDir
+        appFilesDir = dir
+        diagFile = File(dir, "process_diag.log")
     }
 
     fun installCrashHandler(context: Context, processTag: String) {
@@ -156,6 +161,27 @@ object AppDebugLog {
             if (isNotEmpty()) append("\n")
             append("--- 跨进程与崩溃诊断日志 ---\n")
             append(diag)
+        }
+        val wdDir = appFilesDir?.let { File(it, "root_watchdog") }
+        if (wdDir != null && wdDir.isDirectory) {
+            val statusTxt = runCatching {
+                val f = File(wdDir, "status.txt")
+                if (f.exists()) f.readText(Charsets.UTF_8).trim() else ""
+            }.getOrDefault("")
+            val logTail = runCatching {
+                val f = File(wdDir, "watchdog.log")
+                if (f.exists()) f.readLines(Charsets.UTF_8).takeLast(40).joinToString("\n").trim() else ""
+            }.getOrDefault("")
+            if (statusTxt.isNotBlank() || logTail.isNotBlank()) {
+                if (isNotEmpty()) append("\n")
+                append("--- Root 保活守护状态与日志 ---\n")
+                if (statusTxt.isNotBlank()) {
+                    append(statusTxt).append("\n")
+                }
+                if (logTail.isNotBlank()) {
+                    append(logTail)
+                }
+            }
         }
     }.trimEnd()
 

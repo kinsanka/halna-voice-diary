@@ -21,6 +21,16 @@ class BootCompletedReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? VoiceDiaryApp ?: return
         if (app.hasRepository()) {
             app.repository.triggerSync()
+            if (app.repository.prefs.rootKeepAliveEnabled) {
+                val pending = goAsync()
+                Thread({
+                    try {
+                        RootWatchdogManager.ensureStartedIfEnabled(context.applicationContext, true)
+                    } finally {
+                        runCatching { pending.finish() }
+                    }
+                }, "vd-root-boot").start()
+            }
         }
         QuickRecordTileService.requestSync(context.applicationContext)
     }

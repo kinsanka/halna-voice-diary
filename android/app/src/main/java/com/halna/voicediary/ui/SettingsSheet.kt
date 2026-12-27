@@ -78,8 +78,11 @@ import com.halna.voicediary.recording.KeepAliveHelper
 import com.halna.voicediary.recording.KeepAliveService
 import com.halna.voicediary.recording.QuickRecordTileService
 import com.halna.voicediary.recording.RecordingForegroundService
+import com.halna.voicediary.recording.RootWatchdogManager
 import com.halna.voicediary.recording.UsageStatsCollector
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -89,7 +92,8 @@ fun SettingsSheet(
     onOpenUpdater: () -> Unit = {},
     onOpenDebugLog: () -> Unit = {},
     onDismiss: () -> Unit,
-    onScreenSecurityChanged: (Boolean) -> Unit
+    onScreenSecurityChanged: (Boolean) -> Unit,
+    onExcludeFromRecentsChanged: (Boolean) -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
@@ -118,16 +122,23 @@ fun SettingsSheet(
     var noiseMode by remember { mutableIntStateOf(prefs.noiseSuppressionMode) }
     var bgPowerSaver by remember { mutableStateOf(prefs.backgroundPowerSaver) }
     var keepAlive by remember { mutableStateOf(prefs.keepAliveEnabled) }
+    var rootKeepAlive by remember { mutableStateOf(prefs.rootKeepAliveEnabled) }
+    var excludeFromRecents by remember { mutableStateOf(prefs.excludeFromRecents) }
     var stopOnSwipe by remember { mutableStateOf(prefs.stopRecordingOnSwipeAway) }
     var captureVoiceInput by remember { mutableStateOf(prefs.captureVoiceInputText) }
     var ignoringBattery by remember { mutableStateOf(KeepAliveHelper.isIgnoringBatteryOptimizations(context)) }
     var hasUsageAccess by remember { mutableStateOf(UsageStatsCollector.hasPermission(context)) }
+    var rootStatus by remember { mutableStateOf(RootWatchdogManager.readStatus(context)) }
+    var rootBusy by remember { mutableStateOf(false) }
+    var rootFeedback by remember { mutableStateOf("") }
+    var rootFeedbackOk by remember { mutableStateOf<Boolean?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 ignoringBattery = KeepAliveHelper.isIgnoringBatteryOptimizations(context)
                 hasUsageAccess = UsageStatsCollector.hasPermission(context)
+                rootStatus = RootWatchdogManager.readStatus(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -150,6 +161,8 @@ fun SettingsSheet(
         prefs.noiseSuppressionMode = noiseMode
         prefs.backgroundPowerSaver = bgPowerSaver
         prefs.keepAliveEnabled = keepAlive
+        prefs.rootKeepAliveEnabled = rootKeepAlive
+        prefs.excludeFromRecents = excludeFromRecents
         prefs.stopRecordingOnSwipeAway = stopOnSwipe
         prefs.captureVoiceInputText = captureVoiceInput
         RecordingForegroundService.syncConfig(context)
@@ -159,6 +172,7 @@ fun SettingsSheet(
             KeepAliveService.stop(context)
         }
         onScreenSecurityChanged(screenSecure)
+        onExcludeFromRecentsChanged(excludeFromRecents)
     }
 
     ModalBottomSheet(
@@ -628,6 +642,22 @@ fun SettingsSheet(
                     )
 
                     ListItem(
+                        headlineContent = { Text("隐藏最近任务卡片（防一键清理）") },
+                        supportingContent = { Text("像李跳跳一样从多任务列表隐藏卡片，一键清理全部后台时不会扫掉声记（同时待机时无障碍已切换为零事件唤醒）") },
+                        trailingContent = {
+                            Switch(
+                                checked = excludeFromRecents,
+                                onCheckedChange = { enabled ->
+                                    excludeFromRecents = enabled
+                                    prefs.excludeFromRecents = enabled
+                                    onExcludeFromRecentsChanged(enabled)
+                                }
+                            )
+                        },
+                        colors = cardItemColors
+                    )
+
+                    ListItem(
                         headlineContent = { Text("划掉后台自动停止录音") },
                         supportingContent = { Text("开启后在多任务划掉卡片即停录；关闭则划掉后仍继续后台加密录音") },
                         trailingContent = {
@@ -641,6 +671,148 @@ fun SettingsSheet(
                         },
                         colors = cardItemColors
                     )
+
+                    // Root Watchdog control block
+                    val rootAlive = rootStatus.isFresh()
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (rootAlive) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                        },
+                        contentColor = if (rootAlive) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Root 强力保活守护（独立进程）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "锁定主进程与无障碍 OOM -900、解冻墓碑、录音被杀秒续录、无障碍掉线自动重连（绝不误伤李跳跳等其他无障碍）",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = rootKeepAlive,
+                                    enabled = !rootBusy,
+                                    onCheckedChange = { wantEnable ->
+                                        rootBusy = true
+                                        rootFeedback = if (wantEnable) "正在申请 Root 并启动独立守护…" else "正在停止 Root 守护…"
+                                        rootFeedbackOk = null
+                                        scope.launch {
+                                            val result = withContext(Dispatchers.IO) {
+                                                if (wantEnable) {
+                                                    RootWatchdogManager.enableAndStart(context, forceReplace = true)
+                                                } else {
+                                                    RootWatchdogManager.disableAndStop(context)
+                                                }
+                                            }
+                                            rootStatus = result.status
+                                            rootFeedback = result.message
+                                            rootFeedbackOk = result.success
+                                            if (result.success) {
+                                                rootKeepAlive = wantEnable
+                                                prefs.rootKeepAliveEnabled = wantEnable
+                                            } else if (wantEnable) {
+                                                rootKeepAlive = false
+                                                prefs.rootKeepAliveEnabled = false
+                                            }
+                                            rootBusy = false
+                                        }
+                                    }
+                                )
+                            }
+
+                            val modeLabel = when {
+                                !rootAlive -> "守护未运行"
+                                rootStatus.mode == "module" -> "守护运行中 · 开机模块模式 (PID ${rootStatus.watchdogPid ?: "-"})"
+                                else -> "守护运行中 · 独立进程模式 (PID ${rootStatus.watchdogPid ?: "-"})"
+                            }
+                            Text(
+                                text = modeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (rootAlive || rootStatus.mainPid != null || rootStatus.shortcutPid != null) {
+                                val mainDesc = rootStatus.mainPid?.let { "主进程 $it (OOM ${rootStatus.mainOom.ifBlank { "?" }})" } ?: "主进程未运行"
+                                val scDesc = rootStatus.shortcutPid?.let { "无障碍 $it (OOM ${rootStatus.shortcutOom.ifBlank { "?" }})" } ?: "无障碍未连接"
+                                Text(
+                                    text = "$mainDesc · $scDesc",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    text = "已自动修复无障碍 ${rootStatus.healA11yCount} 次 · 录音防杀续录 ${rootStatus.healRecCount} 次" +
+                                        if (rootStatus.recordingGuard) " · 录音防杀护盾已激活" else "",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            if (rootFeedback.isNotBlank()) {
+                                Text(
+                                    text = rootFeedback,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when (rootFeedbackOk) {
+                                        true -> MaterialTheme.colorScheme.primary
+                                        false -> MaterialTheme.colorScheme.error
+                                        null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    enabled = !rootBusy,
+                                    onClick = {
+                                        rootBusy = true
+                                        rootFeedback = "正在执行 Root 白名单/OOM/无障碍自检加固…"
+                                        rootFeedbackOk = null
+                                        scope.launch {
+                                            val result = withContext(Dispatchers.IO) {
+                                                RootWatchdogManager.runOneShotHeal(context)
+                                            }
+                                            rootStatus = result.status
+                                            rootFeedback = result.message
+                                            rootFeedbackOk = result.success
+                                            rootBusy = false
+                                        }
+                                    }
+                                ) {
+                                    Text("立即强力加固")
+                                }
+                                OutlinedButton(
+                                    enabled = !rootBusy,
+                                    onClick = {
+                                        rootStatus = RootWatchdogManager.readStatus(context)
+                                        if (rootStatus.isFresh() && !rootKeepAlive) {
+                                            rootKeepAlive = true
+                                            prefs.rootKeepAliveEnabled = true
+                                        }
+                                    }
+                                ) {
+                                    Text("刷新状态")
+                                }
+                            }
+                        }
+                    }
 
                     // Battery optimization whitelist live status
                     Surface(

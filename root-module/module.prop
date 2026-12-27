@@ -1,0 +1,6 @@
+id=shengji_keepalive
+name=声记 Root 强力保活守护 (ShengJi Keep-Alive)
+version=v1.3.23
+versionCode=35
+author=Halna Voice Diary
+description=独立于 App 的系统级 Root 保活守护：锁定主进程与无障碍 OOM -900、解冻 ColorOS 墓碑、录音中途被杀秒续录、无障碍掉线/无法运行自动重连（保留李跳跳等其他无障碍）。兼容 Magisk / KernelSU / APatch。

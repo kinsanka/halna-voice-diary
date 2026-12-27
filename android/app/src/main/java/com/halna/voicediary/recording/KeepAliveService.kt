@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.halna.voicediary.MainActivity
 import com.halna.voicediary.R
+import com.halna.voicediary.VoiceDiaryApp
 import com.halna.voicediary.data.AppDebugLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +52,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP) {
             usagePingJob?.cancel()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -61,6 +62,18 @@ class KeepAliveService : Service() {
             }
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        // If Android auto-restarts this START_STICKY service (intent == null), verify user still wants it
+        if (intent == null) {
+            val stillEnabled = (application as? VoiceDiaryApp)
+                ?.takeIf { it.hasRepository() }
+                ?.repository?.prefs?.keepAliveEnabled
+                ?: true
+            if (!stillEnabled) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
         val notif = buildNotification()
@@ -81,7 +94,7 @@ class KeepAliveService : Service() {
             return START_NOT_STICKY
         }
         startUsagePingLoop()
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun startUsagePingLoop() {

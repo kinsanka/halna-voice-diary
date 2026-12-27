@@ -1,6 +1,7 @@
 package com.halna.voicediary.recording
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var tracker: DictationCaptureTracker
     private var micStateReceiverRegistered = false
+    private var textEventsSubscribed = true
 
     private val idleFlushRunnable = Runnable {
         try {
@@ -55,6 +57,7 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
                 val silenced = intent.getBooleanExtra(RecordingForegroundService.EXTRA_SILENCED, false)
                 val enabled = intent.getBooleanExtra(RecordingForegroundService.EXTRA_CAPTURE_DICTATION, true)
                 val nowMs = intent.getLongExtra(RecordingForegroundService.EXTRA_TIMESTAMP_MS, System.currentTimeMillis())
+                updateTextEventSubscription(recording && enabled)
                 val flushed = tracker.updateMicState(recording, silenced, enabled, nowMs)
                 if (flushed != null) {
                     forwardCapturedDictation(flushed)
@@ -72,6 +75,9 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         try {
             tracker = DictationCaptureTracker(selfPackage = packageName)
+            // Zero-wakeup standby (LiTiaoTiao style): unsubscribe from text/focus IPC events
+            // while idle so ColorOS battery monitor sees 0 background wakeups; volume keys stay active.
+            updateTextEventSubscription(false)
             registerMicStateReceiver()
             runCatching {
                 val req = Intent(RecordingForegroundService.ACTION_REQUEST_MIC_STATE).apply {
@@ -79,7 +85,7 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
                 }
                 sendBroadcast(req)
             }
-            AppDebugLog.recordProcessDiag("SHORTCUT", "onServiceConnected")
+            AppDebugLog.recordProcessDiag("SHORTCUT", "onServiceConnected (idle zero-wakeup mode)")
         } catch (t: Throwable) {
             AppDebugLog.recordProcessDiag("SHORTCUT", "onServiceConnected error", t)
         }
@@ -204,6 +210,25 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
             startedMs = captured.startedMs,
             endedMs = captured.endedMs
         )
+    }
+
+    private fun updateTextEventSubscription(subscribe: Boolean) {
+        if (textEventsSubscribed == subscribe) return
+        runCatching {
+            val info = serviceInfo ?: return
+            val desiredEvents = if (subscribe) {
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED
+            } else {
+                0
+            }
+            val keyFlag = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            info.eventTypes = desiredEvents
+            info.flags = info.flags or keyFlag
+            setServiceInfo(info)
+            textEventsSubscribed = subscribe
+        }.onFailure { t ->
+            AppDebugLog.recordProcessDiag("SHORTCUT", "updateTextEventSubscription($subscribe) failed", t)
+        }
     }
 
     private fun registerMicStateReceiver() {

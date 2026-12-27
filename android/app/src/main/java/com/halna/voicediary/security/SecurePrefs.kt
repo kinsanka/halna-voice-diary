@@ -79,6 +79,12 @@ class SecurePrefs(context: Context) {
     private var cachedKeepAlive: Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
 
     @Volatile
+    private var cachedRootKeepAlive: Boolean = prefs.getBoolean(KEY_ROOT_KEEP_ALIVE, false)
+
+    @Volatile
+    private var cachedExcludeFromRecents: Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
+
+    @Volatile
     private var cachedStopOnSwipeAway: Boolean = prefs.getBoolean(KEY_STOP_ON_SWIPE, true)
 
     @Volatile
@@ -241,6 +247,20 @@ class SecurePrefs(context: Context) {
             prefs.edit().putBoolean(KEY_KEEP_ALIVE, value).apply()
         }
 
+    var rootKeepAliveEnabled: Boolean
+        get() = cachedRootKeepAlive
+        set(value) {
+            cachedRootKeepAlive = value
+            prefs.edit().putBoolean(KEY_ROOT_KEEP_ALIVE, value).apply()
+        }
+
+    var excludeFromRecents: Boolean
+        get() = cachedExcludeFromRecents
+        set(value) {
+            cachedExcludeFromRecents = value
+            prefs.edit().putBoolean(KEY_EXCLUDE_FROM_RECENTS, value).apply()
+        }
+
     var stopRecordingOnSwipeAway: Boolean
         get() = cachedStopOnSwipeAway
         set(value) {
@@ -282,6 +302,8 @@ class SecurePrefs(context: Context) {
         private const val KEY_NOISE_MODE = "noise_suppression_mode"
         private const val KEY_BG_POWER_SAVER = "bg_power_saver"
         private const val KEY_KEEP_ALIVE = "keep_alive_enabled"
+        private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive_enabled"
+        private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
         private const val KEY_STOP_ON_SWIPE = "stop_on_swipe_away"
         private const val KEY_CAPTURE_VOICE_INPUT = "capture_voice_input_text"
     }

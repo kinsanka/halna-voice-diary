@@ -1,6 +1,7 @@
 package com.halna.voicediary
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -26,12 +27,14 @@ import com.halna.voicediary.recording.KeepAliveService
 import com.halna.voicediary.recording.LocationCollector
 import com.halna.voicediary.recording.RecordingForegroundService
 import com.halna.voicediary.recording.RecordingStateHolder
+import com.halna.voicediary.recording.RootWatchdogManager
 import com.halna.voicediary.ui.DebugLogSheet
 import com.halna.voicediary.ui.HomeScreen
 import com.halna.voicediary.ui.RecordingDetailSheet
 import com.halna.voicediary.ui.SettingsSheet
 import com.halna.voicediary.ui.UpdateSheet
 import com.halna.voicediary.ui.theme.VoiceDiaryTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -77,6 +80,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         requestHighRefreshRate()
         applyScreenSecurity(repo.prefs.screenSecurityEnabled)
+        applyExcludeFromRecents(repo.prefs.excludeFromRecents)
 
         player = AudioPlayerController(repo)
         hasMicPermission = checkMicGranted()
@@ -87,6 +91,10 @@ class MainActivity : ComponentActivity() {
 
         if (repo.prefs.keepAliveEnabled) {
             KeepAliveService.start(this)
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            RootWatchdogManager.ensureStateFiles(this@MainActivity)
+            RootWatchdogManager.ensureStartedIfEnabled(this@MainActivity, repo.prefs.rootKeepAliveEnabled)
         }
 
         if (!hasMicPermission) {
@@ -206,7 +214,8 @@ class MainActivity : ComponentActivity() {
                             showDebugLog = true
                         },
                         onDismiss = { showSettings = false },
-                        onScreenSecurityChanged = { enabled -> applyScreenSecurity(enabled) }
+                        onScreenSecurityChanged = { enabled -> applyScreenSecurity(enabled) },
+                        onExcludeFromRecentsChanged = { exclude -> applyExcludeFromRecents(exclude) }
                     )
                 }
 
@@ -347,6 +356,15 @@ class MainActivity : ComponentActivity() {
             )
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun applyExcludeFromRecents(exclude: Boolean) {
+        runCatching {
+            val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager ?: return
+            am.appTasks.forEach { task ->
+                task.setExcludeFromRecents(exclude)
+            }
         }
     }
 }
