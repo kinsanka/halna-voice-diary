@@ -25,8 +25,8 @@ android {
         applicationId = "com.halna.voicediary"
         minSdk = 26
         targetSdk = 35
-        versionCode = 40
-        versionName = "1.3.28"
+        versionCode = 41
+        versionName = "1.3.29"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

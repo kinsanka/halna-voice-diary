@@ -1,6 +1,7 @@
 package com.halna.voicediary.data
 
 import android.content.Context
+import com.halna.voicediary.recording.LocationCollector
 import com.halna.voicediary.recording.PcmToM4aEncoder
 import com.halna.voicediary.recording.RecordingStateHolder
 import com.halna.voicediary.security.SecurePrefs
@@ -16,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -564,6 +566,32 @@ class RecordingRepository(context: Context) {
 
     @Volatile
     private var lastHealthCheckMs: Long = 0L
+
+    private val _footprintRefresh = MutableStateFlow(FootprintRefresh())
+    val footprintRefresh = _footprintRefresh.asStateFlow()
+
+    fun refreshFootprints() {
+        val current = _footprintRefresh.value
+        if (current.busy || !_footprintRefresh.compareAndSet(current, FootprintRefresh(busy = true))) return
+        scope.launch {
+            val message = try {
+                telemetryMutex.withLock {
+                    if (!LocationCollector.hasLocationPermission(appContext)) return@withLock "请先允许定位权限"
+                    if (!prefs.isServerConfigured()) return@withLock "请先配对服务器，再采集足迹"
+                    val ping = LocationCollector.collectCurrentLocation(
+                        appContext, forceFresh = true, requireRecentFix = true
+                    ) ?: return@withLock "未获取到近期位置，请检查系统定位后重试"
+                    val remote = api.uploadLifeTelemetry(location = ping, health = null)
+                    _lifeOverview.update { it.withFootprints(remote) }
+                    "已采集足迹 · ${ping.recordedAt.substring(11, 19)}"
+                }
+            } catch (e: Exception) {
+                AppDebugLog.e("LIFE", "单独采集足迹失败", e)
+                "未能确认足迹更新，请检查网络后重试"
+            }
+            _footprintRefresh.value = FootprintRefresh(message = message)
+        }
+    }
 
     private val demand = RefreshPolicy()
 

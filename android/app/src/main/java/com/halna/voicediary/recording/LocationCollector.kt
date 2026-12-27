@@ -85,13 +85,14 @@ object LocationCollector {
     @SuppressLint("MissingPermission")
     suspend fun collectCurrentLocation(
         context: Context,
-        forceFresh: Boolean = false
+        forceFresh: Boolean = false,
+        requireRecentFix: Boolean = false
     ): LocalLocationPing? = withContext(Dispatchers.IO) {
         if (!hasLocationPermission(context)) return@withContext null
         val nowMs = System.currentTimeMillis()
 
         // 0) Fast zero-power cooldown return when we just fetched a fix < 3 min ago
-        if (!forceFresh) {
+        if (!forceFresh && !requireRecentFix) {
             val cached = lastPing
             if (cached != null && nowMs - lastFixAtMs < ACTIVE_FIX_COOLDOWN_MS) {
                 return@withContext cached
@@ -142,7 +143,7 @@ object LocationCollector {
                         }
                     }
                 }
-                if (loc != null) {
+                if (loc != null && (!requireRecentFix || recentFix(loc.time, System.currentTimeMillis()))) {
                     best = loc
                     break
                 }
@@ -150,12 +151,13 @@ object LocationCollector {
         }
 
         val loc = best ?: return@withContext null
+        if (requireRecentFix && !recentFix(loc.time, System.currentTimeMillis())) return@withContext null
         val geo = resolveCachedGeocode(context, loc.latitude, loc.longitude)
         val ping = LocalLocationPing(
             lat = loc.latitude,
             lon = loc.longitude,
             accuracyM = if (loc.hasAccuracy()) loc.accuracy else null,
-            recordedAt = ISO_FMT.format(Instant.ofEpochMilli(nowMs)),
+            recordedAt = ISO_FMT.format(Instant.ofEpochMilli(loc.time)),
             address = geo.address,
             city = geo.city,
             district = geo.district,
@@ -166,6 +168,8 @@ object LocationCollector {
         lastFixAtMs = nowMs
         ping
     }
+
+    internal fun recentFix(fixMs: Long, nowMs: Long) = nowMs - fixMs in 0L..60_000L
 
     private fun resolveCachedGeocode(context: Context, lat: Double, lon: Double): GeoInfo {
         if (!lastGeoLat.isNaN() && !lastGeoLon.isNaN() && lastGeoInfo.address.isNotBlank()) {

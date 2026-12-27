@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.halna.voicediary.data.FootprintRefresh
 import com.halna.voicediary.data.LifeHealth
 import com.halna.voicediary.data.LifeLocation
 import com.halna.voicediary.data.LifeOverview
@@ -74,7 +76,8 @@ fun LifeStatusTabContent(
     onRequestActivity: () -> Unit,
     onRequestHealthConnect: () -> Unit,
     onOpenHealthConnectSettings: () -> Unit,
-    onRefreshLife: () -> Unit,
+    footprintRefresh: FootprintRefresh,
+    onRefreshFootprints: () -> Unit,
     onSavePlace: (category: String, name: String) -> Unit,
     onDeletePlace: (placeId: String) -> Unit,
     modifier: Modifier = Modifier
@@ -94,7 +97,8 @@ fun LifeStatusTabContent(
                 weather = overview.weather,
                 hasLocationPermission = hasLocationPermission,
                 onRequestLocation = onRequestLocation,
-                onRefresh = onRefreshLife
+                refreshing = footprintRefresh.busy,
+                onRefresh = onRefreshFootprints
             )
         }
 
@@ -119,7 +123,9 @@ fun LifeStatusTabContent(
         item(key = "today_stays") {
             StaysDwellCard(
                 stays = overview.stays,
-                placeTotals = overview.placeTotals
+                placeTotals = overview.placeTotals,
+                refresh = footprintRefresh,
+                onRefresh = onRefreshFootprints
             )
         }
 
@@ -204,6 +210,7 @@ private fun LocationWeatherCard(
     weather: LifeWeather?,
     hasLocationPermission: Boolean,
     onRequestLocation: () -> Unit,
+    refreshing: Boolean,
     onRefresh: () -> Unit
 ) {
     ElevatedCard(
@@ -259,10 +266,10 @@ private fun LocationWeatherCard(
                         }
                     }
                 }
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = onRefresh, enabled = !refreshing) {
                     Icon(
                         imageVector = Icons.Rounded.MyLocation,
-                        contentDescription = "刷新位置和天气",
+                        contentDescription = "采集足迹并刷新位置和天气",
                         tint = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 }
@@ -424,7 +431,9 @@ private fun PlaceTaggingCard(
 @Composable
 private fun StaysDwellCard(
     stays: List<PlaceStay>,
-    placeTotals: List<PlaceTotal>
+    placeTotals: List<PlaceTotal>,
+    refresh: FootprintRefresh,
+    onRefresh: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -445,13 +454,24 @@ private fun StaysDwellCard(
                 Text(
                     text = "今日停留足迹",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
                 )
+                FilledTonalButton(onClick = onRefresh, enabled = !refresh.busy) {
+                    if (refresh.busy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (refresh.busy) "采集中" else "采集足迹")
+                }
+            }
+            if (!refresh.busy && refresh.message.isNotEmpty()) {
+                Text(refresh.message, style = MaterialTheme.typography.bodySmall)
             }
 
             if (placeTotals.isEmpty() && stays.isEmpty()) {
                 Text(
-                    text = "今天还没有停留记录。开启定位后，声记按需更新位置并同步给哈尔娜。两次刷新之间的行程可能不完整。",
+                    text = "点击「采集足迹」记录一次当前位置并更新停留时长，不会持续定位。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

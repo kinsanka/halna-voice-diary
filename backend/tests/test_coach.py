@@ -670,3 +670,28 @@ def test_failed_recordings_auto_requeue_every_30_minutes(tmp_path: Path):
 
 
 
+
+
+def test_footprint_only_updates_stays_without_health_or_usage(settings, monkeypatch):
+    from datetime import datetime
+    from voice_diary.config import SHANGHAI
+    from voice_diary import life
+
+    monkeypatch.setattr(life, "fetch_weather", lambda *args, **kwargs: None)
+    enc = Encryption(settings.key)
+    headers = {"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM,
+               "X-VD-Body-Enc": ALGORITHM, "Content-Type": "application/octet-stream"}
+    today = datetime.now(SHANGHAI).date().isoformat()
+    with TestClient(create_app(settings)) as client:
+        store = Store(settings.data_dir, enc)
+        store.save_health_snapshot({"date": today, "steps": 1234})
+        original = store.get_health_snapshot(today)
+        location = {"lat": 31.23, "lon": 121.47, "recorded_at": f"{today}T09:30:00+08:00"}
+        response = client.post("/api/v1/life/telemetry", headers=headers,
+                               content=enc.seal(enc.wire, json.dumps({"location": location}).encode()))
+        assert response.status_code == 200
+        overview = json.loads(enc.open(enc.wire, response.content))
+        assert overview["current_location"]["recorded_at"] == location["recorded_at"]
+        assert len(overview["stays"]) == 1 and overview["place_totals"]
+        assert store.get_health_snapshot(today) == original
+        assert store.latest_usage_snapshot(today) is None

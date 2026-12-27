@@ -274,3 +274,13 @@ data class LifeOverview(
     val placeTotals: List<PlaceTotal> = emptyList(),
     val health: LifeHealth? = null
 )
+
+data class FootprintRefresh(val busy: Boolean = false, val message: String = "")
+
+internal fun LifeOverview.withFootprints(remote: LifeOverview) = copy(
+    date = remote.date,
+    currentLocation = remote.currentLocation,
+    weather = remote.weather,
+    stays = remote.stays,
+    placeTotals = remote.placeTotals
+)

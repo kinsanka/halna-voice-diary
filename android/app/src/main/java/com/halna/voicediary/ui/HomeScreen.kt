@@ -83,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halna.voicediary.data.CoachOverview
 import com.halna.voicediary.data.ErrorTranslator
 import com.halna.voicediary.data.HealthStatus
+import com.halna.voicediary.data.FootprintRefresh
 import com.halna.voicediary.data.LifeOverview
 import com.halna.voicediary.data.RecordingEntry
 import com.halna.voicediary.recording.PlaybackUiState
@@ -120,7 +121,8 @@ fun HomeScreen(
     onOpenHealthConnectSettings: () -> Unit = {},
     onRefresh: () -> Unit,
     onRefreshCoach: () -> Unit = {},
-    onRefreshLife: (Boolean) -> Unit = {},
+    footprintRefresh: FootprintRefresh,
+    onRefreshFootprints: () -> Unit,
     onSavePlace: (String, String) -> Unit = { _, _ -> },
     onDeletePlace: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -421,7 +423,6 @@ fun HomeScreen(
                     selected = activeTab == 2,
                     onClick = {
                         activeTab = 2
-                        onRefreshLife(false)
                     },
                     icon = { Icon(Icons.Rounded.Explore, contentDescription = "状态") },
                     label = { Text("状态") }
@@ -454,7 +455,8 @@ fun HomeScreen(
                 onRequestActivity = onRequestActivityPermission,
                 onRequestHealthConnect = onRequestHealthConnect,
                 onOpenHealthConnectSettings = onOpenHealthConnectSettings,
-                onRefreshLife = { onRefreshLife(true) },
+                footprintRefresh = footprintRefresh,
+                onRefreshFootprints = onRefreshFootprints,
                 onSavePlace = onSavePlace,
                 onDeletePlace = onDeletePlace,
                 modifier = Modifier.padding(innerPadding)

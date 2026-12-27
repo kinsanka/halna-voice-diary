@@ -68,7 +68,11 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         refreshLifePermissionStates()
-        if (grants.values.any { it }) repo.triggerTelemetrySync(permissionGranted = true)
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        ) {
+            repo.refreshFootprints()
+        } else if (grants.values.any { it }) repo.triggerTelemetrySync(permissionGranted = true)
     }
 
     private val healthConnectLauncher = registerForActivityResult(
@@ -113,6 +117,7 @@ class MainActivity : ComponentActivity() {
                 val recordings by repo.recordings.collectAsStateWithLifecycle()
                 val coachOverview by repo.coachOverview.collectAsStateWithLifecycle()
                 val lifeOverview by repo.lifeOverview.collectAsStateWithLifecycle()
+                val footprintRefresh by repo.footprintRefresh.collectAsStateWithLifecycle()
                 val playbackState by player.state.collectAsStateWithLifecycle()
                 val uploadProgress by repo.uploadProgress.collectAsStateWithLifecycle()
                 val health by repo.health.collectAsStateWithLifecycle()
@@ -166,7 +171,11 @@ class MainActivity : ComponentActivity() {
                     onOpenHealthConnectSettings = { HealthDataCollector.openHealthConnectSettings(this) },
                     onRefresh = { repo.triggerSync(manual = true) },
                     onRefreshCoach = { repo.triggerTelemetrySync() },
-                    onRefreshLife = { forceGps -> repo.triggerTelemetrySync(forceFreshGps = forceGps) },
+                    footprintRefresh = footprintRefresh,
+                    onRefreshFootprints = {
+                        if (LocationCollector.hasLocationPermission(this)) repo.refreshFootprints()
+                        else requestLocationPermissions()
+                    },
                     onSavePlace = { cat, name -> repo.saveCurrentPlace(cat, name) },
                     onDeletePlace = { id -> repo.deleteSavedPlace(id) },
                     onOpenSettings = { showSettings = true },
@@ -252,6 +261,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         player.setUiVisible(true)
         RecordingStateHolder.isUiForeground = true
+        repo.triggerTelemetrySync()
     }
 
     override fun onStop() {
@@ -265,7 +275,6 @@ class MainActivity : ComponentActivity() {
         hasMicPermission = checkMicGranted()
         refreshLifePermissionStates()
         repo.triggerSync()
-        repo.triggerTelemetrySync()
     }
 
     private fun refreshLifePermissionStates() {
