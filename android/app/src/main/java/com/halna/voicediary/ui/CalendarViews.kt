@@ -133,6 +133,105 @@ fun CollapsibleDayHeader(
 }
 
 @Composable
+private fun PeriodHeader(
+    unit: String,
+    title: String,
+    summary: String,
+    isCurrent: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit
+) {
+    val period = if (unit == "月") "个月" else "一周"
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        IconButton(onClick = onPrev, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Rounded.ChevronLeft, contentDescription = "上$period")
+        }
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.weight(1f)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (isCurrent) {
+                    Surface(
+                        shape = RoundedCornerShape(100),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ) {
+                        Text(
+                            text = "本$unit",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        IconButton(onClick = onNext, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Rounded.ChevronRight, contentDescription = "下$period")
+        }
+    }
+}
+
+@Composable
+private fun PeriodFilter(
+    unit: String,
+    isCurrent: Boolean,
+    selectedDate: LocalDate?,
+    onSelectDate: (LocalDate?) -> Unit,
+    onJump: () -> Unit
+) {
+    if (!isCurrent || selectedDate != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (selectedDate != null) {
+                    "已选：${formatLocalDateLabel(selectedDate)}"
+                } else {
+                    "点击日期查看当天录音，再点一次看整$unit"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (selectedDate != null) {
+                    TextButton(onClick = { onSelectDate(null) }) {
+                        Text("看整$unit", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                if (!isCurrent) {
+                    TextButton(onClick = onJump) {
+                        Text("回本$unit", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun WeekOverviewCard(
     weekStart: LocalDate,
     today: LocalDate,
@@ -168,52 +267,14 @@ fun WeekOverviewCard(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Navigation header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = onPrevWeek, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.ChevronLeft, contentDescription = "上一周")
-                }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "${weekStart.format(SHORT_MD_FMT)} – ${weekEnd.format(SHORT_MD_FMT)}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (isCurrentWeek) {
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ) {
-                                Text(
-                                    text = "本周",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = "共 $totalSegments 段 · ${formatDurationHuman(totalMs)} · 活跃 $activeDays/7 天",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                IconButton(onClick = onNextWeek, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = "下一周")
-                }
-            }
+            PeriodHeader(
+                unit = "周",
+                title = "${weekStart.format(SHORT_MD_FMT)} – ${weekEnd.format(SHORT_MD_FMT)}",
+                summary = "共 $totalSegments 段 · ${formatDurationHuman(totalMs)} · 活跃 $activeDays/7 天",
+                isCurrent = isCurrentWeek,
+                onPrev = onPrevWeek,
+                onNext = onNextWeek
+            )
 
             // 7-day bar strip
             Row(
@@ -313,38 +374,7 @@ fun WeekOverviewCard(
                 }
             }
 
-            if (!isCurrentWeek || selectedDate != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (selectedDate != null) {
-                            "已选：${formatLocalDateLabel(selectedDate)}"
-                        } else {
-                            "点击上方任意一天可单独筛选"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (selectedDate != null) {
-                            TextButton(onClick = { onSelectDate(null) }) {
-                                Text("看整周", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        if (!isCurrentWeek) {
-                            TextButton(onClick = onJumpThisWeek) {
-                                Text("回本周", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
+            PeriodFilter("周", isCurrentWeek, selectedDate, onSelectDate, onJumpThisWeek)
         }
     }
 }
@@ -386,52 +416,14 @@ fun MonthCalendarCard(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Month navigation header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = onPrevMonth, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.ChevronLeft, contentDescription = "上个月")
-                }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "${yearMonth.year}年${yearMonth.monthValue}月",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (isCurrentMonth) {
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ) {
-                                Text(
-                                    text = "本月",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = "共 $totalSegments 段 · ${formatDurationHuman(totalMs)} · 活跃 $activeDays 天",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                IconButton(onClick = onNextMonth, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = "下个月")
-                }
-            }
+            PeriodHeader(
+                unit = "月",
+                title = "${yearMonth.year}年${yearMonth.monthValue}月",
+                summary = "共 $totalSegments 段 · ${formatDurationHuman(totalMs)} · 活跃 $activeDays 天",
+                isCurrent = isCurrentMonth,
+                onPrev = onPrevMonth,
+                onNext = onNextMonth
+            )
 
             // Weekday header row
             Row(modifier = Modifier.fillMaxWidth()) {
@@ -545,38 +537,7 @@ fun MonthCalendarCard(
                 }
             }
 
-            if (!isCurrentMonth || selectedDate != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (selectedDate != null) {
-                            "已选：${formatLocalDateLabel(selectedDate)}"
-                        } else {
-                            "点击日期查看当天录音，再点一次看整月"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (selectedDate != null) {
-                            TextButton(onClick = { onSelectDate(null) }) {
-                                Text("看整月", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        if (!isCurrentMonth) {
-                            TextButton(onClick = onJumpThisMonth) {
-                                Text("回本月", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
+            PeriodFilter("月", isCurrentMonth, selectedDate, onSelectDate, onJumpThisMonth)
         }
     }
 }

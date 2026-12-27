@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -178,8 +179,30 @@ fun HomeScreen(
         return expandedOverrides[groupKey] ?: defaultExpanded
     }
 
-    fun toggleDayExpanded(groupKey: String, defaultExpanded: Boolean) {
-        expandedOverrides[groupKey] = !isDayExpanded(groupKey, defaultExpanded)
+    fun LazyListScope.recordingDays(groups: List<DayGroup>, prefix: String = "", filtered: Boolean = false) {
+        groups.forEachIndexed { index, group ->
+            val scopeKey = prefix + group.key
+            val defaultExpanded = filtered || index == 0
+            val expanded = isDayExpanded(scopeKey, defaultExpanded)
+            item(key = "${prefix}header_${group.key}") {
+                CollapsibleDayHeader(
+                    group = group,
+                    expanded = expanded,
+                    onToggle = { expandedOverrides[scopeKey] = !isDayExpanded(scopeKey, defaultExpanded) }
+                )
+            }
+            if (expanded) {
+                items(group.entries, key = { prefix + it.clientId }) { entry ->
+                    RecordingHistoryCard(
+                        entry = entry,
+                        playbackState = playbackState,
+                        uploadProgress = uploadProgress[entry.clientId],
+                        onClick = { onSelectRecording(entry) },
+                        onTogglePlay = { onTogglePlay(entry) }
+                    )
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -567,27 +590,7 @@ fun HomeScreen(
                             EmptyHistoryCard(isSyncing = isSyncing && isServerConfigured)
                         }
                     } else {
-                        dayGroups.forEachIndexed { idx, group ->
-                            val expanded = isDayExpanded(group.key, defaultExpanded = idx == 0)
-                            item(key = "day_header_${group.key}") {
-                                CollapsibleDayHeader(
-                                    group = group,
-                                    expanded = expanded,
-                                    onToggle = { toggleDayExpanded(group.key, defaultExpanded = idx == 0) }
-                                )
-                            }
-                            if (expanded) {
-                                items(items = group.entries, key = { it.clientId }) { entry ->
-                                    RecordingHistoryCard(
-                                        entry = entry,
-                                        playbackState = playbackState,
-                                        uploadProgress = uploadProgress[entry.clientId],
-                                        onClick = { onSelectRecording(entry) },
-                                        onTogglePlay = { onTogglePlay(entry) }
-                                    )
-                                }
-                            }
-                        }
+                        recordingDays(dayGroups)
                     }
                 }
 
@@ -639,29 +642,7 @@ fun HomeScreen(
                             )
                         }
                     } else {
-                        visibleGroups.forEachIndexed { idx, group ->
-                            val scopeKey = "week_${group.key}"
-                            val defaultExp = weekSelectedDate != null || idx == 0
-                            val expanded = isDayExpanded(scopeKey, defaultExpanded = defaultExp)
-                            item(key = "week_header_${group.key}") {
-                                CollapsibleDayHeader(
-                                    group = group,
-                                    expanded = expanded,
-                                    onToggle = { toggleDayExpanded(scopeKey, defaultExpanded = defaultExp) }
-                                )
-                            }
-                            if (expanded) {
-                                items(items = group.entries, key = { "w_${it.clientId}" }) { entry ->
-                                    RecordingHistoryCard(
-                                        entry = entry,
-                                        playbackState = playbackState,
-                                        uploadProgress = uploadProgress[entry.clientId],
-                                        onClick = { onSelectRecording(entry) },
-                                        onTogglePlay = { onTogglePlay(entry) }
-                                    )
-                                }
-                            }
-                        }
+                        recordingDays(visibleGroups, "week_", weekSelectedDate != null)
                     }
                 }
 
@@ -712,29 +693,7 @@ fun HomeScreen(
                             )
                         }
                     } else {
-                        visibleGroups.forEachIndexed { idx, group ->
-                            val scopeKey = "month_${group.key}"
-                            val defaultExp = monthSelectedDate != null || idx == 0
-                            val expanded = isDayExpanded(scopeKey, defaultExpanded = defaultExp)
-                            item(key = "month_header_${group.key}") {
-                                CollapsibleDayHeader(
-                                    group = group,
-                                    expanded = expanded,
-                                    onToggle = { toggleDayExpanded(scopeKey, defaultExpanded = defaultExp) }
-                                )
-                            }
-                            if (expanded) {
-                                items(items = group.entries, key = { "m_${it.clientId}" }) { entry ->
-                                    RecordingHistoryCard(
-                                        entry = entry,
-                                        playbackState = playbackState,
-                                        uploadProgress = uploadProgress[entry.clientId],
-                                        onClick = { onSelectRecording(entry) },
-                                        onTogglePlay = { onTogglePlay(entry) }
-                                    )
-                                }
-                            }
-                        }
+                        recordingDays(visibleGroups, "month_", monthSelectedDate != null)
                     }
                 }
             }

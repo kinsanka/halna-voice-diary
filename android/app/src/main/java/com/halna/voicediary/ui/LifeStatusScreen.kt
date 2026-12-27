@@ -451,7 +451,7 @@ private fun StaysDwellCard(
 
             if (placeTotals.isEmpty() && stays.isEmpty()) {
                 Text(
-                    text = "今天还没有停留记录。开启定位后，声记每 15 分钟自动记录一次位置并汇总停留时长，也会同步给哈尔娜。",
+                    text = "今天还没有停留记录。开启定位后，声记定期记录位置并汇总停留时长，也会同步给哈尔娜。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

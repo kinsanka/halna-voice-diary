@@ -67,7 +67,7 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
     PreferenceSwitch("后台录音省电", "息屏或切到后台时，每 200 毫秒批量读取音频。", prefs.backgroundPowerSaver) {
         prefs.backgroundPowerSaver = it
     }
-    PreferenceSwitch("常驻后台", "通过前台服务保持音量快捷键待命，并在白天亮屏时定期同步。", prefs.keepAliveEnabled) {
+    PreferenceSwitch("常驻后台", "保持音量快捷键待命。亮屏时每 10 分钟检查一次同步，息屏时暂停定时检查。", prefs.keepAliveEnabled) {
         prefs.keepAliveEnabled = it
         RootWatchdogManager.setKeepAliveFlag(context, it)
         if (it) KeepAliveService.start(context) else KeepAliveService.stop(context)

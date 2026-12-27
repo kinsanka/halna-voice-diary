@@ -584,19 +584,7 @@ class RecordingRepository(context: Context) {
         private const val TELEMETRY_COOLDOWN_MS = 5 * 60 * 1000L // 5-minute minimum cadence for location/weather/health/usage
     }
 
-    fun triggerUsageSync() {
-        scope.launch {
-            syncAllTelemetryIfDue(force = false)
-        }
-    }
-
-    fun triggerCoachRefresh() {
-        scope.launch {
-            syncAllTelemetryIfDue(force = false)
-        }
-    }
-
-    fun triggerLifeSync(forceFreshGps: Boolean = false, permissionGranted: Boolean = false) {
+    fun triggerTelemetrySync(forceFreshGps: Boolean = false, permissionGranted: Boolean = false) {
         scope.launch {
             syncAllTelemetryIfDue(force = forceFreshGps, permissionGranted = permissionGranted)
         }
@@ -614,8 +602,9 @@ class RecordingRepository(context: Context) {
                 if (!permissionGranted && last != null && now - last < TELEMETRY_COOLDOWN_MS) return@withLock
             }
             lastTelemetryCollectMs = now
-            syncUsageSnapshotInternal(forceUpload = force)
-            refreshCoachOverview()
+            val usage = collectUsageToday()
+            if (usage != null) uploadUsageIfDue(usage, force)
+            refreshCoachOverview(usage)
             syncLifeTelemetryInternal(forceFreshGps = force)
         }
     }
@@ -746,16 +735,17 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    private suspend fun syncUsageSnapshotInternal(forceUpload: Boolean = false) {
-        val localSnap = runCatching {
-            com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
-        }.getOrNull() ?: return
-        // Immediately reflect real-time local UsageStats in UI (0ms latency)
-        _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
+    private fun collectUsageToday(): UsageSnapshot? = runCatching {
+        com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
+    }.getOrNull()?.also { snapshot ->
+        _coachOverview.value = _coachOverview.value.copy(usageToday = snapshot)
+    }
+
+    private suspend fun uploadUsageIfDue(localSnap: UsageSnapshot, forceUpload: Boolean) {
         if (!prefs.isServerConfigured()) return
         val sig = "${localSnap.date}:${localSnap.totalMinutes}:${localSnap.apps.take(5).joinToString(",") { "${it.packageName}=${it.totalMinutes}/${it.recentMinutes}" }}"
         val nowMs = System.currentTimeMillis()
-        if (!forceUpload && sig == lastUsageUploadSig && (nowMs - lastUsageUploadMs) < 5 * 60 * 1000L) {
+        if (!forceUpload && sig == lastUsageUploadSig && (nowMs - lastUsageUploadMs) < TELEMETRY_COOLDOWN_MS) {
             return
         }
         runCatching { api.uploadUsageSnapshot(localSnap) }
@@ -765,13 +755,7 @@ class RecordingRepository(context: Context) {
             }
     }
 
-    suspend fun refreshCoachOverview() {
-        val localSnap = runCatching {
-            com.halna.voicediary.recording.UsageStatsCollector.collectToday(appContext)
-        }.getOrNull()
-        if (localSnap != null) {
-            _coachOverview.value = _coachOverview.value.copy(usageToday = localSnap)
-        }
+    private suspend fun refreshCoachOverview(localSnap: UsageSnapshot? = collectUsageToday()) {
         if (!prefs.isServerConfigured()) return
         runCatching { api.fetchCoachOverview() }.getOrNull()?.let { ov ->
             // Always prefer fresher local UsageStats over older server snapshot

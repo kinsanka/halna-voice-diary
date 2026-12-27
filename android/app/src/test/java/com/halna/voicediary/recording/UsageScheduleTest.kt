@@ -1,29 +1,30 @@
 package com.halna.voicediary.recording
 
-import java.time.LocalTime
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class UsageScheduleTest {
-    private fun wait(time: String, remaining: Long = 0) =
-        UsageSchedule.delayMs(LocalTime.parse(time), remaining)
+    private val schedule = UsageSchedule(0L)
 
-    @Test fun quietHoursAreHalfOpen() {
-        assertEquals(0L, wait("00:29:59"))
-        assertEquals(7 * 3600_000L, wait("00:30"))
-        assertEquals(1L, wait("07:29:59.999"))
-        assertEquals(0L, wait("07:30"))
+    @Test fun continuousUseHasNoNighttimeGap() {
+        assertEquals(600_000L, schedule.poll(0L, true))
+        for (minute in 1..1440) {
+            val remaining = ((10 - minute % 10) % 10) * 60_000L
+            assertEquals(remaining, schedule.poll(minute * 60_000L, true))
+        }
     }
 
-    @Test fun nextCheckCanCrossMidnightOrEnterQuietHours() {
-        assertEquals(600_000L, wait("23:55", 600_000))
-        assertEquals(430 * 60_000L, wait("00:20", 600_000))
-        assertEquals(600_000L, wait("07:25", 600_000))
+    @Test fun shortScreenOffKeepsTheOriginalDeadline() {
+        assertNull(schedule.poll(300_000L, false))
+        assertEquals(250L, schedule.poll(599_750L, true))
+        assertEquals(0L, schedule.poll(600_000L, true))
     }
 
-    @Test fun resumePreservesCadenceWithoutReplayingMissedChecks() {
-        assertEquals(0L, wait("12:00", -3600_000))
-        assertEquals(250L, wait("12:00", 250))
-        assertEquals(30 * 60_000L, wait("07:00", -1))
+    @Test fun longScreenOffNeverReplaysMissedIntervals() {
+        assertNull(schedule.poll(600_000L, false))
+        assertNull(schedule.poll(36_000_000L, false))
+        assertEquals(0L, schedule.poll(36_000_000L, true))
+        assertEquals(600_000L, schedule.poll(36_000_000L, true))
     }
 }

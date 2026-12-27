@@ -20,8 +20,6 @@ import com.halna.voicediary.MainActivity
 import com.halna.voicediary.R
 import com.halna.voicediary.VoiceDiaryApp
 import com.halna.voicediary.data.AppDebugLog
-import java.time.LocalTime
-import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,8 +35,7 @@ class KeepAliveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var usagePingJob: Job? = null
 
-    private val zone = ZoneId.of("Asia/Shanghai")
-    private var nextDue = SystemClock.elapsedRealtime() + UsageSchedule.INTERVAL_MS
+    private val schedule = UsageSchedule(SystemClock.elapsedRealtime())
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) usagePingJob?.cancel()
@@ -65,18 +62,6 @@ class KeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            usagePingJob?.cancel()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            } else {
-                @Suppress("DEPRECATION")
-                runCatching { stopForeground(true) }
-            }
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
         // If Android auto-restarts this START_STICKY service (intent == null), verify user still wants it
         if (intent == null) {
             val stillEnabled = (application as? VoiceDiaryApp)
@@ -114,16 +99,15 @@ class KeepAliveService : Service() {
         if (usagePingJob?.isActive == true) return
         usagePingJob = scope.launch {
             val pm = getSystemService(PowerManager::class.java)
-            while (isActive && pm?.isInteractive == true) {
-                val wait = UsageSchedule.delayMs(LocalTime.now(zone), nextDue - SystemClock.elapsedRealtime())
+            while (isActive) {
+                val wait = schedule.poll(SystemClock.elapsedRealtime(), pm?.isInteractive == true) ?: break
                 if (wait > 0) {
                     delay(wait)
                     continue
                 }
-                nextDue = SystemClock.elapsedRealtime() + UsageSchedule.INTERVAL_MS
                 val app = application as VoiceDiaryApp
                 if (app.hasRepository() && app.repository.prefs.isServerConfiguredFlow.value) {
-                    app.repository.triggerUsageSync()
+                    app.repository.triggerTelemetrySync()
                 }
             }
         }
@@ -175,7 +159,6 @@ class KeepAliveService : Service() {
 
     companion object {
         const val ACTION_START = "com.halna.voicediary.keepalive.START"
-        const val ACTION_STOP = "com.halna.voicediary.keepalive.STOP"
         private const val CHANNEL_ID = "halna_vd_keepalive_min"
         private const val NOTIFICATION_ID = 8766
 
@@ -191,10 +174,7 @@ class KeepAliveService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, KeepAliveService::class.java).apply {
-                action = ACTION_STOP
-            }
-            runCatching { context.startService(intent) }
+            context.stopService(Intent(context, KeepAliveService::class.java))
         }
     }
 }

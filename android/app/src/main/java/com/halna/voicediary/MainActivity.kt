@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         refreshLifePermissionStates()
-        if (grants.values.any { it }) repo.triggerLifeSync(permissionGranted = true)
+        if (grants.values.any { it }) repo.triggerTelemetrySync(permissionGranted = true)
     }
 
     private val healthConnectLauncher = registerForActivityResult(
@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         hasHealthConnectPermission = granted.isNotEmpty()
         refreshLifePermissionStates()
-        if (granted.isNotEmpty()) repo.triggerLifeSync(permissionGranted = true)
+        if (granted.isNotEmpty()) repo.triggerTelemetrySync(permissionGranted = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -161,8 +161,8 @@ class MainActivity : ComponentActivity() {
                     onRequestHealthConnect = { requestHealthConnectPermissions() },
                     onOpenHealthConnectSettings = { HealthDataCollector.openHealthConnectSettings(this) },
                     onRefresh = { repo.triggerSync(manual = true) },
-                    onRefreshCoach = { repo.triggerCoachRefresh() },
-                    onRefreshLife = { forceGps -> repo.triggerLifeSync(forceFreshGps = forceGps) },
+                    onRefreshCoach = { repo.triggerTelemetrySync() },
+                    onRefreshLife = { forceGps -> repo.triggerTelemetrySync(forceFreshGps = forceGps) },
                     onSavePlace = { cat, name -> repo.saveCurrentPlace(cat, name) },
                     onDeletePlace = { id -> repo.deleteSavedPlace(id) },
                     onOpenSettings = { showSettings = true },
