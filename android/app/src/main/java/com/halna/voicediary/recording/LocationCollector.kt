@@ -152,6 +152,10 @@ object LocationCollector {
 
         val loc = best ?: return@withContext null
         if (requireRecentFix && !recentFix(loc.time, System.currentTimeMillis())) return@withContext null
+        describe(context, loc)
+    }
+
+    internal fun describe(context: Context, loc: Location): LocalLocationPing {
         val geo = resolveCachedGeocode(context, loc.latitude, loc.longitude)
         val ping = LocalLocationPing(
             lat = loc.latitude,
@@ -165,8 +169,8 @@ object LocationCollector {
             provider = loc.provider.orEmpty()
         )
         lastPing = ping
-        lastFixAtMs = nowMs
-        ping
+        lastFixAtMs = loc.time
+        return ping
     }
 
     internal fun recentFix(fixMs: Long, nowMs: Long) = nowMs - fixMs in 0L..60_000L

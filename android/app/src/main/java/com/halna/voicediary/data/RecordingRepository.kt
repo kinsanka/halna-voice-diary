@@ -570,6 +570,17 @@ class RecordingRepository(context: Context) {
     private val _footprintRefresh = MutableStateFlow(FootprintRefresh())
     val footprintRefresh = _footprintRefresh.asStateFlow()
 
+    internal suspend fun saveAutomaticFootprint(location: android.location.Location) = withContext(Dispatchers.IO) {
+        telemetryMutex.withLock {
+            check(prefs.isServerConfigured() && LocationCollector.hasLocationPermission(appContext))
+            val ping = LocationCollector.describe(appContext, location)
+            currentCoroutineContext().ensureActive()
+            val remote = api.uploadLifeTelemetry(location = ping, health = null)
+            _lifeOverview.update { it.withFootprints(remote) }
+            ping
+        }
+    }
+
     fun refreshFootprints() {
         val current = _footprintRefresh.value
         if (current.busy || !_footprintRefresh.compareAndSet(current, FootprintRefresh(busy = true))) return

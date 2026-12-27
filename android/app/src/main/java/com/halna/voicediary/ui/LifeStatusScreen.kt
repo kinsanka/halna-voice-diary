@@ -1,5 +1,13 @@
 package com.halna.voicediary.ui
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Switch
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.halna.voicediary.recording.FootprintService
+import com.halna.voicediary.recording.LocationCollector
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -429,6 +437,44 @@ private fun PlaceTaggingCard(
 }
 
 @Composable
+private fun AutoFootprintControl() {
+    val context = LocalContext.current
+    val tracking by FootprintService.state.collectAsStateWithLifecycle()
+    var denied by remember { mutableStateOf(false) }
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        denied = !LocationCollector.hasLocationPermission(context)
+        if (!denied) FootprintService.setEnabled(context, true)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("自动采集足迹", style = MaterialTheme.typography.titleSmall)
+            Text(
+                if (tracking.enabled) tracking.detail else "移动 5 分钟一次，静止 30 分钟一次，静止满 1 小时后每小时一次。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = tracking.enabled, onCheckedChange = { enabled ->
+            denied = false
+            if (enabled && !LocationCollector.hasLocationPermission(context)) {
+                permissions.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+            } else {
+                FootprintService.setEnabled(context, enabled)
+            }
+        })
+    }
+    Text(
+        when {
+            denied -> "请在系统设置中允许声记使用位置。"
+            !tracking.enabled && tracking.detail.isNotEmpty() -> tracking.detail
+            else -> "开启后在后台定位并同步到已配对服务器，可从通知停止。系统休眠时可能延迟。"
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
 private fun StaysDwellCard(
     stays: List<PlaceStay>,
     placeTotals: List<PlaceTotal>,
@@ -469,9 +515,11 @@ private fun StaysDwellCard(
                 Text(refresh.message, style = MaterialTheme.typography.bodySmall)
             }
 
+            AutoFootprintControl()
+
             if (placeTotals.isEmpty() && stays.isEmpty()) {
                 Text(
-                    text = "点击「采集足迹」记录一次当前位置并更新停留时长，不会持续定位。",
+                    text = "暂时没有停留记录。也可以点「采集足迹」单独记录一次。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
