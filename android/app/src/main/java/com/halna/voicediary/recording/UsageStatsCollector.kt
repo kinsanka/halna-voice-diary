@@ -2,6 +2,7 @@ package com.halna.voicediary.recording
 
 import android.app.AppOpsManager
 import android.app.usage.UsageEvents
+import android.app.usage.UsageEventsQuery
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
@@ -21,6 +22,15 @@ import java.time.format.DateTimeFormatter
  * Android's official UsageStatsManager.queryEvents API (far more accurate than queryUsageStats).
  */
 object UsageStatsCollector {
+
+    private val usageEventTypes = intArrayOf(
+        UsageEvents.Event.ACTIVITY_RESUMED,
+        UsageEvents.Event.ACTIVITY_PAUSED,
+        UsageEvents.Event.ACTIVITY_STOPPED,
+        UsageEvents.Event.SCREEN_NON_INTERACTIVE,
+        UsageEvents.Event.KEYGUARD_SHOWN,
+        UsageEvents.Event.DEVICE_SHUTDOWN
+    )
 
     private val SHANGHAI = ZoneId.of("Asia/Shanghai")
     private val ISO_FMT = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(SHANGHAI)
@@ -71,7 +81,7 @@ object UsageStatsCollector {
      * with interval union merging per package to avoid double-counting during transitions.
      */
     internal fun aggregateEvents(
-        events: List<RawUsageEvent>,
+        events: Sequence<RawUsageEvent>,
         startOfDayMs: Long,
         nowMs: Long,
         recentCutoffMs: Long
@@ -93,14 +103,13 @@ object UsageStatsCollector {
             val pkg = ev.packageName
             if (pkg.isBlank()) continue
             val ts = ev.timeStamp
-            val key = "$pkg#${ev.className}"
             when (ev.eventType) {
                 UsageEvents.Event.ACTIVITY_RESUMED -> {
-                    activeByKey[key] = pkg to ts
+                    activeByKey["$pkg#${ev.className}"] = pkg to ts
                 }
                 UsageEvents.Event.ACTIVITY_PAUSED,
                 UsageEvents.Event.ACTIVITY_STOPPED -> {
-                    val active = activeByKey.remove(key)
+                    val active = activeByKey.remove("$pkg#${ev.className}")
                     if (active != null) {
                         recordInterval(active.first, active.second, ts)
                     }
@@ -108,11 +117,10 @@ object UsageStatsCollector {
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE,
                 UsageEvents.Event.KEYGUARD_SHOWN,
                 UsageEvents.Event.DEVICE_SHUTDOWN -> {
-                    val entries = activeByKey.values.toList()
-                    activeByKey.clear()
-                    for ((p, start) in entries) {
+                    for ((p, start) in activeByKey.values) {
                         recordInterval(p, start, ts)
                     }
+                    activeByKey.clear()
                 }
             }
         }
@@ -168,20 +176,21 @@ object UsageStatsCollector {
 
         // Query 2h before midnight so apps already open across 00:00 are clamped & counted cleanly
         val queryStartMs = startOfDayMs - 2 * 3600_000L
-        val events = runCatching { usm.queryEvents(queryStartMs, nowMs) }.getOrNull() ?: return null
-        val event = UsageEvents.Event()
-        val rawEvents = ArrayList<RawUsageEvent>(512)
-        while (events.hasNextEvent()) {
-            events.getNextEvent(event)
-            val pkg = event.packageName ?: continue
-            rawEvents.add(
-                RawUsageEvent(
-                    packageName = pkg,
-                    className = event.className.orEmpty(),
-                    eventType = event.eventType,
-                    timeStamp = event.timeStamp
-                )
-            )
+        // Filter before IPC where supported. Some OEMs only implement the legacy query.
+        val filtered = if (Build.VERSION.SDK_INT >= 35) {
+            runCatching {
+                usm.queryEvents(UsageEventsQuery.Builder(queryStartMs, nowMs)
+                    .setEventTypes(*usageEventTypes).build())
+            }.getOrNull()
+        } else null
+        val events = filtered ?: runCatching { usm.queryEvents(queryStartMs, nowMs) }.getOrNull() ?: return null
+        val rawEvents = sequence {
+            val event = UsageEvents.Event()
+            while (events.hasNextEvent() && events.getNextEvent(event)) {
+                if (filtered == null && event.eventType !in usageEventTypes) continue
+                val pkg = event.packageName ?: continue
+                yield(RawUsageEvent(pkg, event.className.orEmpty(), event.eventType, event.timeStamp))
+            }
         }
 
         val aggregated = aggregateEvents(rawEvents, startOfDayMs, nowMs, recentCutoffMs)
@@ -206,10 +215,9 @@ object UsageStatsCollector {
                     ignoredPrefixes.none { entry.packageName == it || entry.packageName.startsWith("$it.") }
             }
             .map { entry ->
-                val label = resolveLabel(pm, entry.packageName)
                 AppUsageItem(
                     packageName = entry.packageName,
-                    label = label,
+                    label = entry.packageName,
                     totalMinutes = ((entry.totalMs + 30_000L) / 60_000L).toInt().coerceAtLeast(1),
                     recentMinutes = ((entry.recentMs + 30_000L) / 60_000L).toInt(),
                     lastUsedAt = if (entry.lastUsedMs > 0L) ISO_FMT.format(Instant.ofEpochMilli(entry.lastUsedMs)) else ""
@@ -217,6 +225,7 @@ object UsageStatsCollector {
             }
             .sortedWith(compareByDescending<AppUsageItem> { it.totalMinutes }.thenByDescending { it.recentMinutes })
             .take(40)
+            .map { it.copy(label = resolveLabel(pm, it.packageName)) }
 
         val totalMin = items.sumOf { it.totalMinutes }
         return UsageSnapshot(

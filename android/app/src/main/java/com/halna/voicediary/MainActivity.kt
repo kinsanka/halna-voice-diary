@@ -239,10 +239,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        player.setUiVisible(true)
         RecordingStateHolder.isUiForeground = true
     }
 
     override fun onStop() {
+        player.setUiVisible(false)
         RecordingStateHolder.isUiForeground = false
         super.onStop()
     }

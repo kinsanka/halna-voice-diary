@@ -67,11 +67,17 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
     PreferenceSwitch("后台录音省电", "息屏或切到后台时，每 200 毫秒批量读取音频。", prefs.backgroundPowerSaver) {
         prefs.backgroundPowerSaver = it
     }
-    PreferenceSwitch("常驻后台", "保持音量快捷键待命。亮屏时每 10 分钟检查一次同步，息屏时暂停定时检查。", prefs.keepAliveEnabled) {
+    PreferenceSwitch("常驻后台", "保持音量快捷键待命。关闭下方定时同步仍可使用快捷键。", prefs.keepAliveEnabled) {
         prefs.keepAliveEnabled = it
         RootWatchdogManager.setKeepAliveFlag(context, it)
         if (it) KeepAliveService.start(context) else KeepAliveService.stop(context)
     }
+    PreferenceSwitch(
+        "常驻期间定时同步",
+        "亮屏且解锁时每 10 分钟检查使用时长、位置和健康数据。关闭不影响录音上传和手动刷新。",
+        prefs.periodicSync.value,
+        prefs::setPeriodicSync
+    )
     // Battery optimization whitelist live status
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -154,7 +160,7 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "需要 Root 授权。定期检查录音和无障碍连接，可能增加待机耗电。",
+                        text = "需要 Root 授权。息屏后仍定期检查，独立于上方同步开关。关闭可减少待机耗电，但会失去 Root 自动恢复。",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }

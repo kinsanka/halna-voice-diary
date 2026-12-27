@@ -21,7 +21,7 @@ class UsageStatsCollectorTest {
             UsageStatsCollector.RawUsageEvent("com.ss.android.ugc.aweme", "MainActivity", UsageEvents.Event.ACTIVITY_PAUSED, dayStart + 3_100L + 40 * 60_000L)
         )
         val out = UsageStatsCollector.aggregateEvents(
-            events = events,
+            events = events.asSequence().constrainOnce(),
             startOfDayMs = dayStart,
             nowMs = dayStart + 50 * 60_000L,
             recentCutoffMs = dayStart + 20 * 60_000L
@@ -40,12 +40,25 @@ class UsageStatsCollectorTest {
             UsageStatsCollector.RawUsageEvent("com.tencent.mm", "LauncherUI", UsageEvents.Event.SCREEN_NON_INTERACTIVE, dayStart + 10 * 60_000L)
         )
         val out = UsageStatsCollector.aggregateEvents(
-            events = events,
+            events = events.asSequence().constrainOnce(),
             startOfDayMs = dayStart,
             nowMs = dayStart + 20 * 60_000L,
             recentCutoffMs = dayStart
         )
         assertEquals(1, out.size)
         assertEquals(10 * 60_000L, out[0].totalMs)
+    }
+
+    @Test fun lockFlushesAllAppsButDoesNotCountTimeBehindKeyguard() {
+        val events = sequenceOf(
+            UsageStatsCollector.RawUsageEvent("a", "A", UsageEvents.Event.ACTIVITY_RESUMED, 100L),
+            UsageStatsCollector.RawUsageEvent("b", "B", UsageEvents.Event.ACTIVITY_RESUMED, 150L),
+            UsageStatsCollector.RawUsageEvent("system", "", UsageEvents.Event.KEYGUARD_SHOWN, 300L),
+            UsageStatsCollector.RawUsageEvent("a", "A", UsageEvents.Event.ACTIVITY_PAUSED, 600L)
+        )
+        val result = UsageStatsCollector.aggregateEvents(events, 0L, 800L, 200L).associateBy { it.packageName }
+        assertEquals(200L, result.getValue("a").totalMs)
+        assertEquals(150L, result.getValue("b").totalMs)
+        assertEquals(100L, result.getValue("a").recentMs)
     }
 }

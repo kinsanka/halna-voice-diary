@@ -347,7 +347,16 @@ class AudioPlayerController(private val repository: RecordingRepository) {
         }
     }
 
+    private var uiVisible = false
+
+    fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
+        if (!visible) tickerJob?.cancel()
+        else if (_state.value.isPlaying) startTicker()
+    }
+
     private fun startTicker() {
+        if (!uiVisible) return
         tickerJob?.cancel()
         tickerJob = scope.launch {
             while (isActive) {

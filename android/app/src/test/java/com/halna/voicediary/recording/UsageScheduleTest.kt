@@ -21,6 +21,14 @@ class UsageScheduleTest {
         assertEquals(0L, schedule.poll(600_000L, true))
     }
 
+    @Test fun notificationWakeDoesNotConsumeAnOverdueCheck() {
+        assertNull(schedule.poll(640_000L, interactive = true, locked = true))
+        assertNull(schedule.poll(650_000L, interactive = false, locked = true))
+        assertNull(schedule.poll(700_000L, interactive = true, locked = true))
+        assertEquals(0L, schedule.poll(710_000L, interactive = true, locked = false))
+        assertEquals(600_000L, schedule.poll(710_000L, interactive = true, locked = false))
+    }
+
     @Test fun longScreenOffNeverReplaysMissedIntervals() {
         assertNull(schedule.poll(600_000L, false))
         assertNull(schedule.poll(36_000_000L, false))

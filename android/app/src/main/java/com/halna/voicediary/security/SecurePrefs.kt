@@ -78,6 +78,14 @@ class SecurePrefs(context: Context) {
     @Volatile
     private var cachedKeepAlive: Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
 
+    private val _periodicSync = MutableStateFlow(prefs.getBoolean(KEY_PERIODIC_SYNC, true))
+    val periodicSync = _periodicSync.asStateFlow()
+
+    fun setPeriodicSync(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PERIODIC_SYNC, enabled).apply()
+        _periodicSync.value = enabled
+    }
+
     @Volatile
     private var cachedRootKeepAlive: Boolean = prefs.getBoolean(KEY_ROOT_KEEP_ALIVE, false)
 
@@ -302,6 +310,7 @@ class SecurePrefs(context: Context) {
         private const val KEY_NOISE_MODE = "noise_suppression_mode"
         private const val KEY_BG_POWER_SAVER = "bg_power_saver"
         private const val KEY_KEEP_ALIVE = "keep_alive_enabled"
+        private const val KEY_PERIODIC_SYNC = "periodic_sync"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive_enabled"
         private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
         private const val KEY_STOP_ON_SWIPE = "stop_on_swipe_away"

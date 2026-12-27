@@ -1,5 +1,6 @@
 package com.halna.voicediary.recording
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -25,7 +26,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -36,27 +42,15 @@ class KeepAliveService : Service() {
     private var usagePingJob: Job? = null
 
     private val schedule = UsageSchedule(SystemClock.elapsedRealtime())
-    private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) usagePingJob?.cancel()
-            else startUsagePingLoop()
-        }
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_SCREEN_OFF)
-        }, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onDestroy() {
-        usagePingJob?.cancel()
-        unregisterReceiver(screenReceiver)
         scope.cancel()
         super.onDestroy()
     }
@@ -97,19 +91,51 @@ class KeepAliveService : Service() {
 
     private fun startUsagePingLoop() {
         if (usagePingJob?.isActive == true) return
+        val app = application as VoiceDiaryApp
+        if (!app.hasRepository()) return
+        val prefs = app.repository.prefs
         usagePingJob = scope.launch {
-            val pm = getSystemService(PowerManager::class.java)
-            while (isActive) {
-                val wait = schedule.poll(SystemClock.elapsedRealtime(), pm?.isInteractive == true) ?: break
-                if (wait > 0) {
-                    delay(wait)
-                    continue
-                }
-                val app = application as VoiceDiaryApp
-                if (app.hasRepository() && app.repository.prefs.isServerConfiguredFlow.value) {
-                    app.repository.triggerTelemetrySync()
+            combine(prefs.periodicSync, prefs.isServerConfiguredFlow) { enabled, configured ->
+                enabled && configured
+            }.distinctUntilChanged().collectLatest { enabled ->
+                if (enabled) monitorScreen(app)
+            }
+        }
+    }
+
+    // Register only while periodic sync is useful. Unlock may follow SCREEN_ON much later.
+    private suspend fun monitorScreen(app: VoiceDiaryApp): Unit = coroutineScope {
+        val pm = getSystemService(PowerManager::class.java)
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        var timer: Job? = null
+        fun startTimer() {
+            if (timer?.isActive == true) return
+            timer = launch {
+                while (isActive) {
+                    val wait = schedule.poll(
+                        SystemClock.elapsedRealtime(),
+                        interactive = pm?.isInteractive == true,
+                        locked = keyguard?.isKeyguardLocked == true
+                    ) ?: break
+                    if (wait > 0) delay(wait) else app.repository.triggerTelemetrySync()
                 }
             }
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF) timer?.cancel() else startTimer()
+            }
+        }
+        ContextCompat.registerReceiver(this@KeepAliveService, receiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        try {
+            startTimer()
+            awaitCancellation()
+        } finally {
+            unregisterReceiver(receiver)
         }
     }
 
