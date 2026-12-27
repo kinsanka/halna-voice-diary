@@ -7,6 +7,7 @@ import com.halna.voicediary.security.TransportCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -121,6 +122,41 @@ class ApiClient(private val prefs: SecurePrefs) {
             return TransportCrypto.decrypt(raw, key)
         }
         return raw
+    }
+
+    private val refreshClient by lazy {
+        client.newBuilder().readTimeout(330, TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).build()
+    }
+
+    // Waiting for a ticket never calls the device collectors. Cancel the HTTP call on opt-out.
+    suspend fun waitForAgentRefresh(): String = suspendCancellableCoroutine { cont ->
+        val req = baseBuilder("/api/v1/life/refresh/wait").get().build()
+        check(req.isHttps && activeEncKey() != null)
+        val call = refreshClient.newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                cont.resumeWith(Result.failure(e))
+            }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                cont.resumeWith(runCatching {
+                    response.use {
+                        check(it.isSuccessful && it.header("X-VD-Body-Enc") == "aes-256-gcm")
+                        val ticket = JSONObject(String(decodeResponseBytes(it), Charsets.UTF_8)).getString("ticket")
+                        check(ticket.isEmpty() || ticket.matches(Regex("[a-f0-9]{32}")))
+                        ticket
+                    }
+                })
+            }
+        })
+    }
+
+    suspend fun finishAgentRefresh(ticket: String, status: String) = withContext(Dispatchers.IO) {
+        val builder = baseBuilder("/api/v1/life/refresh/finish")
+        val body = JSONObject().put("ticket", ticket).put("status", status)
+        attachEncryptedJsonBody(builder, body.toString().toByteArray(Charsets.UTF_8))
+        refreshClient.newCall(builder.build()).execute().use { check(it.isSuccessful) }
     }
 
     suspend fun checkHealth(): HealthStatus = withContext(Dispatchers.IO) {

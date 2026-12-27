@@ -78,12 +78,23 @@ class SecurePrefs(context: Context) {
     @Volatile
     private var cachedKeepAlive: Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
 
-    private val _periodicSync = MutableStateFlow(prefs.getBoolean(KEY_PERIODIC_SYNC, true))
-    val periodicSync = _periodicSync.asStateFlow()
+    // Never infer permission for remote refresh from the old local timer preference.
+    private val _agentRefresh = MutableStateFlow(prefs.getBoolean(KEY_AGENT_REFRESH, false))
+    val agentRefresh = _agentRefresh.asStateFlow()
+    private val _agentConnection = MutableStateFlow(0L)
+    val agentConnection = _agentConnection.asStateFlow()
 
-    fun setPeriodicSync(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_PERIODIC_SYNC, enabled).apply()
-        _periodicSync.value = enabled
+    fun setAgentRefresh(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AGENT_REFRESH, enabled).apply()
+        _agentRefresh.value = enabled
+        updateAgentConnection()
+    }
+
+    private fun updateAgentConnection() {
+        _agentConnection.value = if (_agentRefresh.value && cachedKeepAlive &&
+            cachedTransitEnc && cachedServerUrl.startsWith("https://", ignoreCase = true) &&
+            cachedBearerToken.isNotBlank() && cachedTransportEncKey.isNotBlank()
+        ) _agentConnection.value + 1L else 0L
     }
 
     @Volatile
@@ -124,6 +135,7 @@ class SecurePrefs(context: Context) {
     }
 
     private fun updateConfiguredFlag() {
+        updateAgentConnection()
         _isServerConfigured.value = cachedServerUrl.isNotBlank() && cachedBearerToken.isNotBlank()
     }
 
@@ -136,6 +148,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim().trimEnd('/').ifBlank { DEFAULT_SERVER_URL }
             if (cleaned == cachedServerUrl) return
+            if (_agentRefresh.value) setAgentRefresh(false)
             cachedServerUrl = cleaned
             updateConfiguredFlag()
             ioScope.launch {
@@ -153,6 +166,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim()
             if (cleaned == cachedBearerToken) return
+            if (_agentRefresh.value) setAgentRefresh(false)
             cachedBearerToken = cleaned
             updateConfiguredFlag()
             ioScope.launch {
@@ -170,6 +184,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim()
             if (cleaned == cachedTransportEncKey) return
+            if (_agentRefresh.value) setAgentRefresh(false)
             cachedTransportEncKey = cleaned
             updateConfiguredFlag()
             ioScope.launch {
@@ -203,6 +218,7 @@ class SecurePrefs(context: Context) {
         get() = cachedTransitEnc
         set(value) {
             cachedTransitEnc = value
+            updateAgentConnection()
             prefs.edit().putBoolean(KEY_TRANSIT_ENC, value).apply()
         }
 
@@ -252,6 +268,7 @@ class SecurePrefs(context: Context) {
         get() = cachedKeepAlive
         set(value) {
             cachedKeepAlive = value
+            updateAgentConnection()
             prefs.edit().putBoolean(KEY_KEEP_ALIVE, value).apply()
         }
 
@@ -310,7 +327,7 @@ class SecurePrefs(context: Context) {
         private const val KEY_NOISE_MODE = "noise_suppression_mode"
         private const val KEY_BG_POWER_SAVER = "bg_power_saver"
         private const val KEY_KEEP_ALIVE = "keep_alive_enabled"
-        private const val KEY_PERIODIC_SYNC = "periodic_sync"
+        private const val KEY_AGENT_REFRESH = "agent_refresh_enabled"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive_enabled"
         private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
         private const val KEY_STOP_ON_SWIPE = "stop_on_swipe_away"

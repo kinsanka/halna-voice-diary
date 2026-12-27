@@ -321,7 +321,7 @@ internal fun ColumnScope.SyncSettings(
             },
             modifier = Modifier.weight(1f)
         ) {
-            Text("保存并同步")
+            Text("立即同步")
         }
     }
 

@@ -10,6 +10,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -168,7 +172,10 @@ class MainActivity : ComponentActivity() {
                     onOpenSettings = { showSettings = true },
                     onOpenUpdater = { showUpdater = true },
                     onOpenDebugLog = { showDebugLog = true },
-                    onSelectRecording = { entry -> selectedClientId = entry.clientId },
+                    onSelectRecording = { entry ->
+                        selectedClientId = entry.clientId
+                        repo.triggerTelemetrySync()
+                    },
                     onRetryRecording = { entry -> repo.retryRecording(entry) },
                     onRetryRecordingsAll = { entries -> repo.retryRecordingsSequentially(entries) },
                     onTogglePlay = { entry -> player.togglePlay(entry) },
@@ -201,7 +208,11 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                if (showSettings) {
+                AnimatedVisibility(
+                    visible = showSettings,
+                    enter = slideInHorizontally(tween(250)) { it },
+                    exit = slideOutHorizontally(tween(220)) { it }
+                ) {
                     SettingsSheet(
                         repository = repo,
                         latestRelease = latestRelease,
@@ -254,6 +265,7 @@ class MainActivity : ComponentActivity() {
         hasMicPermission = checkMicGranted()
         refreshLifePermissionStates()
         repo.triggerSync()
+        repo.triggerTelemetrySync()
     }
 
     private fun refreshLifePermissionStates() {

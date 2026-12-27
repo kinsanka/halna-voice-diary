@@ -11,6 +11,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -360,17 +363,18 @@ class RecordingRepository(context: Context) {
     }
 
     fun triggerSync(manual: Boolean = false) {
+        if (manual) triggerTelemetrySync(forceFreshGps = true)
         scope.launch {
-            syncPendingAndRefresh(forceTelemetry = manual)
+            syncPendingAndRefresh(manual = manual)
         }
     }
 
-    suspend fun syncPendingAndRefresh(forceTelemetry: Boolean = false) {
+    private suspend fun syncPendingAndRefresh(manual: Boolean = false) {
         if (_isSyncing.value) return
         _isSyncing.value = true
         try {
             val nowMs = System.currentTimeMillis()
-            if (forceTelemetry || (nowMs - lastHealthCheckMs) >= 2 * 60 * 1000L) {
+            if (manual || (nowMs - lastHealthCheckMs) >= 2 * 60 * 1000L) {
                 lastHealthCheckMs = nowMs
                 scope.launch {
                     delay(200L)
@@ -473,10 +477,6 @@ class RecordingRepository(context: Context) {
             // 4) Free phone storage by deleting local .vdenc files already confirmed on server
             pruneUploadedLocalAudio()
 
-            // 5) ONLY AFTER voice uploads finish, run unified 5-min telemetry (location/weather/health/usage)
-            scope.launch {
-                syncAllTelemetryIfDue(force = forceTelemetry)
-            }
         } finally {
             _isSyncing.value = false
         }
@@ -565,51 +565,41 @@ class RecordingRepository(context: Context) {
     @Volatile
     private var lastHealthCheckMs: Long = 0L
 
-    @Volatile
-    private var lastTelemetryCollectMs: Long? = null
-
-    @Volatile
-    private var lastUsageUploadSig: String = ""
-
-    @Volatile
-    private var lastUsageUploadMs: Long = 0L
-
-    @Volatile
-    private var lastLifeUploadSig: String = ""
-
-    @Volatile
-    private var lastLifeUploadMs: Long = 0L
-
-    companion object {
-        private const val TELEMETRY_COOLDOWN_MS = 5 * 60 * 1000L // 5-minute minimum cadence for location/weather/health/usage
-    }
+    private val demand = RefreshPolicy()
 
     fun triggerTelemetrySync(forceFreshGps: Boolean = false, permissionGranted: Boolean = false) {
         scope.launch {
-            syncAllTelemetryIfDue(force = forceFreshGps, permissionGranted = permissionGranted)
+            refreshOnDemand(forceFreshGps, permissionGranted, agent = false)
         }
     }
 
-    // A missing location must not make every screen refresh repeat all three collectors.
-    // Permission grants can populate new data immediately without forcing a GPS fix.
-    private suspend fun syncAllTelemetryIfDue(force: Boolean = false, permissionGranted: Boolean = false) {
-        if (!force && uploadMutex.isLocked) return
-        telemetryMutex.withLock {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (!force) {
-                if (uploadMutex.isLocked) return@withLock
-                val last = lastTelemetryCollectMs
-                if (!permissionGranted && last != null && now - last < TELEMETRY_COOLDOWN_MS) return@withLock
-            }
-            lastTelemetryCollectMs = now
-            val usage = collectUsageToday()
-            if (usage != null) uploadUsageIfDue(usage, force)
-            refreshCoachOverview(usage)
-            syncLifeTelemetryInternal(forceFreshGps = force)
-        }
+    suspend fun refreshForAgent(): String = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(24_000L) {
+            refreshOnDemand(forceFreshGps = false, permissionGranted = false, agent = true)
+        } ?: "unavailable"
     }
 
-    private suspend fun syncLifeTelemetryInternal(forceFreshGps: Boolean = false) {
+    private suspend fun refreshOnDemand(
+        forceFreshGps: Boolean, permissionGranted: Boolean, agent: Boolean
+    ): String = telemetryMutex.withLock {
+        // Wait for the active audio upload rather than dropping a user's refresh request.
+        uploadMutex.withLock { }
+        currentCoroutineContext().ensureActive()
+        if (agent && prefs.agentConnection.value == 0L) return@withLock "unavailable"
+        if (!demand.shouldCollect(android.os.SystemClock.elapsedRealtime(), forceFreshGps || permissionGranted)) {
+            return@withLock "recent_request"
+        }
+        val usage = collectUsageToday()
+        currentCoroutineContext().ensureActive()
+        val usageSent = usage != null && uploadUsage(usage)
+        currentCoroutineContext().ensureActive()
+        val life = syncLifeTelemetryInternal(forceFreshGps)
+        val status = demand.complete(android.os.SystemClock.elapsedRealtime(), usageSent, life.first, life.second)
+        if (!agent) refreshCoachOverview(usage)
+        status
+    }
+
+    private suspend fun syncLifeTelemetryInternal(forceFreshGps: Boolean): Pair<Boolean, Boolean> {
         val loc = runCatching {
             com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext, forceFresh = forceFreshGps)
         }.onFailure { e ->
@@ -624,7 +614,7 @@ class RecordingRepository(context: Context) {
             val usageMin = _coachOverview.value.usageToday?.totalMinutes
             AppDebugLog.i(
                 "LIFE",
-                "合并采集(5m节流)：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m · 时长=${usageMin ?: "-"}m"
+                "按需采集：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m · 时长=${usageMin ?: "-"}m"
             )
         }
 
@@ -665,32 +655,14 @@ class RecordingRepository(context: Context) {
 
         _lifeOverview.value = cur.copy(currentLocation = localMergedLoc, health = localMergedHealth)
 
-        if (!prefs.isServerConfigured()) return
+        currentCoroutineContext().ensureActive()
+        if (!prefs.isServerConfigured()) return false to false
         if (loc != null || health != null) {
-            // Smart diff-throttle: skip redundant network upload when coordinates (~50m) & health values
-            // haven't changed within the last 8 minutes (unless user explicitly tapped refresh).
-            val sig = buildString {
-                if (loc != null) {
-                    append("${(loc.lat * 2000).toInt()},${(loc.lon * 2000).toInt()}|")
-                }
-                if (health != null) {
-                    append("${health.steps},${health.heartRate?.latestBpm},${health.heartRate?.measuredAt},${health.sleep?.totalMinutes},${health.workouts.size}")
-                }
-            }
-            val nowMs = System.currentTimeMillis()
-            val unchangedRecently = !forceFreshGps &&
-                sig == lastLifeUploadSig &&
-                (nowMs - lastLifeUploadMs) < 8 * 60 * 1000L &&
-                cur.weather != null
-            if (unchangedRecently) return
-
             runCatching { api.uploadLifeTelemetry(loc, health) }
                 .onSuccess { remote ->
-                    lastLifeUploadSig = sig
-                    lastLifeUploadMs = nowMs
                     AppDebugLog.i("LIFE", "位置与健康已加密上传", "place=${remote.currentLocation?.placeName}, weather=${remote.weather?.condition}")
                     _lifeOverview.value = remote
-                    return
+                    return (loc != null) to (health != null)
                 }
                 .onFailure { e ->
                     AppDebugLog.e("LIFE", "位置与健康上传失败", e)
@@ -699,6 +671,7 @@ class RecordingRepository(context: Context) {
         runCatching { api.fetchLifeOverview() }
             .onSuccess { remote -> _lifeOverview.value = remote }
             .onFailure { e -> AppDebugLog.e("LIFE", "拉取位置与健康总览失败", e) }
+        return false to false
     }
 
     fun saveCurrentPlace(category: String, name: String) {
@@ -741,21 +714,10 @@ class RecordingRepository(context: Context) {
         _coachOverview.value = _coachOverview.value.copy(usageToday = snapshot)
     }
 
-    private suspend fun uploadUsageIfDue(localSnap: UsageSnapshot, forceUpload: Boolean) {
-        if (!prefs.isServerConfigured()) return
-        val sig = "${localSnap.date}:${localSnap.totalMinutes}:${localSnap.apps.take(5).joinToString(",") { "${it.packageName}=${it.totalMinutes}/${it.recentMinutes}" }}"
-        val nowMs = System.currentTimeMillis()
-        if (!forceUpload && sig == lastUsageUploadSig && (nowMs - lastUsageUploadMs) < TELEMETRY_COOLDOWN_MS) {
-            return
-        }
-        runCatching { api.uploadUsageSnapshot(localSnap) }
-            .onSuccess {
-                lastUsageUploadSig = sig
-                lastUsageUploadMs = nowMs
-            }
-    }
+    private suspend fun uploadUsage(snapshot: UsageSnapshot): Boolean =
+        prefs.isServerConfigured() && runCatching { api.uploadUsageSnapshot(snapshot) }.isSuccess
 
-    private suspend fun refreshCoachOverview(localSnap: UsageSnapshot? = collectUsageToday()) {
+    private suspend fun refreshCoachOverview(localSnap: UsageSnapshot? = _coachOverview.value.usageToday) {
         if (!prefs.isServerConfigured()) return
         runCatching { api.fetchCoachOverview() }.getOrNull()?.let { ov ->
             // Always prefer fresher local UsageStats over older server snapshot

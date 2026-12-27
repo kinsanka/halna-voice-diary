@@ -264,6 +264,7 @@ class RecordingForegroundService : Service() {
             captureThread = Thread({ runCaptureLoop(ar, noiseMode) }, "vd-audio-capture").apply {
                 start()
             }
+            if (!isRecovery) repo.triggerTelemetrySync()
         } catch (e: Exception) {
             AppDebugLog.e("REC", "启动录音失败", e)
             RootWatchdogManager.clearRecordingActive(this)

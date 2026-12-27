@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halna.voicediary.recording.KeepAliveHelper
 import com.halna.voicediary.recording.KeepAliveService
 import com.halna.voicediary.recording.RootWatchdogManager
@@ -67,17 +68,26 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
     PreferenceSwitch("后台录音省电", "息屏或切到后台时，每 200 毫秒批量读取音频。", prefs.backgroundPowerSaver) {
         prefs.backgroundPowerSaver = it
     }
-    PreferenceSwitch("常驻后台", "保持音量快捷键待命。关闭下方定时同步仍可使用快捷键。", prefs.keepAliveEnabled) {
+    PreferenceSwitch("常驻后台", "保持音量键待命。打开应用、查看记录或开始录音时按需刷新，不定时采集。", prefs.keepAliveEnabled) {
         prefs.keepAliveEnabled = it
         RootWatchdogManager.setKeepAliveFlag(context, it)
         if (it) KeepAliveService.start(context) else KeepAliveService.stop(context)
     }
+    val agentEnabled by prefs.agentRefresh.collectAsStateWithLifecycle()
+    val connection by prefs.agentConnection.collectAsStateWithLifecycle()
     PreferenceSwitch(
-        "常驻期间定时同步",
-        "亮屏且解锁时每 10 分钟检查使用时长、位置和健康数据。关闭不影响录音上传和手动刷新。",
-        prefs.periodicSync.value,
-        prefs::setPeriodicSync
+        "允许 Agent 请求刷新",
+        "允许已配对的服务端在后台请求更新已授权的位置、健康与使用时长。开启后会维持网络连接，可能增加耗电。",
+        agentEnabled,
+        prefs::setAgentRefresh
     )
+    if (agentEnabled) {
+        Text(
+            if (connection == 0L) "需要开启常驻后台，并配置 HTTPS、配对密钥和传输加密。"
+            else "仅响应状态刷新请求。手机离线或系统休眠时可能延迟。",
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
     // Battery optimization whitelist live status
     Surface(
         shape = RoundedCornerShape(14.dp),

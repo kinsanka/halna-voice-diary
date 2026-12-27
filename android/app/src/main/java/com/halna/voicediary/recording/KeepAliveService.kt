@@ -1,20 +1,15 @@
 package com.halna.voicediary.recording
 
-import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
-import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.halna.voicediary.MainActivity
@@ -23,25 +18,20 @@ import com.halna.voicediary.VoiceDiaryApp
 import com.halna.voicediary.data.AppDebugLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/** Keeps the shortcut available. Periodic telemetry only runs while the screen is on. */
+/** Keeps the shortcut available. Remote refresh is separately opt-in. */
 class KeepAliveService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var usagePingJob: Job? = null
-
-    private val schedule = UsageSchedule(SystemClock.elapsedRealtime())
+    private var agentJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,7 +58,7 @@ class KeepAliveService : Service() {
             }
         }
 
-        val notif = buildNotification()
+        val notif = buildNotification((application as VoiceDiaryApp).repository.prefs.agentConnection.value != 0L)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -85,57 +75,45 @@ class KeepAliveService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startUsagePingLoop()
+        observeAgentRequests()
         return START_STICKY
     }
 
-    private fun startUsagePingLoop() {
-        if (usagePingJob?.isActive == true) return
+    private fun observeAgentRequests() {
+        if (agentJob?.isActive == true) return
         val app = application as VoiceDiaryApp
         if (!app.hasRepository()) return
         val prefs = app.repository.prefs
-        usagePingJob = scope.launch {
-            combine(prefs.periodicSync, prefs.isServerConfiguredFlow) { enabled, configured ->
-                enabled && configured
-            }.distinctUntilChanged().collectLatest { enabled ->
-                if (enabled) monitorScreen(app)
-            }
-        }
-    }
-
-    // Register only while periodic sync is useful. Unlock may follow SCREEN_ON much later.
-    private suspend fun monitorScreen(app: VoiceDiaryApp): Unit = coroutineScope {
-        val pm = getSystemService(PowerManager::class.java)
-        val keyguard = getSystemService(KeyguardManager::class.java)
-        var timer: Job? = null
-        fun startTimer() {
-            if (timer?.isActive == true) return
-            timer = launch {
-                while (isActive) {
-                    val wait = schedule.poll(
-                        SystemClock.elapsedRealtime(),
-                        interactive = pm?.isInteractive == true,
-                        locked = keyguard?.isKeyguardLocked == true
-                    ) ?: break
-                    if (wait > 0) delay(wait) else app.repository.triggerTelemetrySync()
+        agentJob = scope.launch {
+            prefs.agentConnection.collectLatest { generation ->
+                val active = generation != 0L
+                val nm = getSystemService(NotificationManager::class.java)
+                runCatching { nm?.notify(NOTIFICATION_ID, buildNotification(active)) }
+                if (!active) return@collectLatest
+                var retryMs = 15_000L
+                while (isActive && prefs.agentConnection.value == generation) {
+                    try {
+                        val ticket = app.repository.api.waitForAgentRefresh()
+                        retryMs = 15_000L
+                        if (ticket.isEmpty()) {
+                            delay(1_000L)
+                            continue
+                        }
+                        if (prefs.agentConnection.value != generation) break
+                        AppDebugLog.i("LIFE", "收到已配对 Agent 的刷新请求")
+                        val result = app.repository.refreshForAgent()
+                        if (prefs.agentConnection.value == generation) {
+                            app.repository.api.finishAgentRefresh(ticket, result)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppDebugLog.w("LIFE", "Agent 刷新连接暂不可用，稍后重试")
+                        delay(retryMs)
+                        retryMs = (retryMs * 2).coerceAtMost(300_000L)
+                    }
                 }
             }
-        }
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == Intent.ACTION_SCREEN_OFF) timer?.cancel() else startTimer()
-            }
-        }
-        ContextCompat.registerReceiver(this@KeepAliveService, receiver, IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_USER_PRESENT)
-        }, ContextCompat.RECEIVER_NOT_EXPORTED)
-        try {
-            startTimer()
-            awaitCancellation()
-        } finally {
-            unregisterReceiver(receiver)
         }
     }
 
@@ -158,7 +136,7 @@ class KeepAliveService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(agent: Boolean = false): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             10,
@@ -171,7 +149,7 @@ class KeepAliveService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_mic)
             .setContentTitle("声记待命中")
-            .setContentText("音量键快捷录音已就绪")
+            .setContentText(if (agent) "音量键待命 · 已允许 Agent 请求状态刷新" else "音量键快捷录音已就绪")
             .setSilent(true)
             .setShowWhen(false)
             .setLocalOnly(true)

@@ -167,3 +167,24 @@ Idempotency marker: `<!-- vd:<recording_id> -->` (if already present in a file, 
 
 - Android stores audio and sensitive cache in app-private `noBackupFilesDir` with `android:allowBackup="false"`, no exported content providers, and optionally `FLAG_SECURE` on sensitive screens. Protect locally stored credentials, the shared key, and cached content with a separate Android Keystore AES key.
 - The server uses owner-only configuration and data permissions (`0600` files, `0700` data directories). Server audio and diary text fields use an AES-256-GCM storage key derived from the shared key for that purpose. Audio is decrypted in memory or in anonymous, short-lived files for conversion. The two Obsidian output files contain readable Markdown under the vault's own protections.
+
+## On-demand phone refresh (v1.3.28)
+
+Run `backend/.venv/bin/python backend/scripts/vd-refresh` on the host for an explicit request.
+This command returns status and timestamps only. Re-read the requested fields from the
+voice diary board after the command. An upload timestamp does not establish when a sensor
+sample was taken. Ordinary reads of the board and overview APIs never trigger collection.
+
+The single-process server uses the existing authenticated, encrypted API under
+`/api/v1/life/refresh`. The Android device requires HTTPS, encryption, the resident
+service and separate opt-in. Changing the server or credentials revokes that opt-in.
+
+- POST with `{"action":"refresh"}` joins one outstanding request. One listener can accept it
+  within 3 seconds. The server waits up to 25 seconds for completion. Nothing is queued for later.
+- GET `/wait` holds one request for up to 300 seconds, returning an opaque ticket or
+  an empty string on idle timeout. A waiting connection does not read device data.
+- POST `/finish` carries the ticket and status. Existing usage and life upload APIs carry
+  data independently. No command arguments, recording controls or permission changes exist.
+- `uploaded` means all three groups uploaded. `partial` means some did. `recent_request`
+  means a request was coalesced within 60 seconds. `offline`, `unavailable`, `timeout` and
+  CLI-only `backend_unavailable` do not confirm a refresh. Always check individual timestamps.

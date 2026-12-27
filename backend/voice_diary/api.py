@@ -26,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .captioner import AUDIO_FORMATS, Captioner
 from .config import SHANGHAI, Settings
+from .refresh import RefreshBroker
 from .crypto import ALGORITHM, NOTE_AAD, OVERHEAD, Encryption, json_bytes
 from .files import atomic_write, private_dir
 from .storage import STATUSES, Store, now
@@ -581,6 +582,34 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
         payload = await read_encrypted_json_body(request, max_bytes=max_bytes, label="payload")
         assert payload is not None
         return payload
+
+    broker = RefreshBroker()
+
+    def snapshot_times():
+        day = datetime.now(SHANGHAI).date().isoformat()
+        return {
+            "usage_uploaded_at": (store.latest_usage_snapshot(day) or {}).get("updated_at"),
+            "health_uploaded_at": (store.get_health_snapshot(day) or {}).get("updated_at"),
+            "location_recorded_at": (store.latest_location_ping() or {}).get("recorded_at"),
+        }
+
+    @life_router.post("/refresh")
+    async def request_refresh(request: Request):
+        payload = await read_encrypted_json(request, max_bytes=1024)
+        if payload != {"action": "refresh"}:
+            raise HTTPException(422, "Only refresh is supported")
+        status = await broker.request()
+        return reply(request, {"status": status, **await run_in_threadpool(snapshot_times)})
+
+    @life_router.get("/refresh/wait")
+    async def wait_refresh(request: Request):
+        ticket = await broker.listen(request)
+        return reply(request, {"ticket": ticket or ""})
+
+    @life_router.post("/refresh/finish")
+    async def finish_refresh(request: Request):
+        payload = await read_encrypted_json(request, max_bytes=1024)
+        return reply(request, {"accepted": broker.finish(payload.get("ticket"), payload.get("status"))})
 
     @life_router.get("/overview")
     async def life_overview(request: Request, date: str | None = None):
