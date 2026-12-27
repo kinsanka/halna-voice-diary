@@ -1,0 +1,262 @@
+package com.halna.voicediary.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.halna.voicediary.recording.KeepAliveHelper
+import com.halna.voicediary.recording.KeepAliveService
+import com.halna.voicediary.recording.RootWatchdogManager
+import com.halna.voicediary.recording.RootWatchdogStatus
+import com.halna.voicediary.security.SecurePrefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun BackgroundSettings(prefs: SecurePrefs) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var ignoringBattery by remember { mutableStateOf(false) }
+    var rootStatus by remember { mutableStateOf(RootWatchdogStatus()) }
+    var rootKeepAlive by remember { mutableStateOf(prefs.rootKeepAliveEnabled) }
+    var rootBusy by remember { mutableStateOf(false) }
+    var rootFeedback by remember { mutableStateOf("") }
+    var rootFeedbackOk by remember { mutableStateOf<Boolean?>(null) }
+
+    fun refreshStatus() {
+        scope.launch {
+            rootStatus = withContext(Dispatchers.IO) { RootWatchdogManager.readStatus(context) }
+        }
+    }
+    LifecycleResumeEffect(context) {
+        ignoringBattery = KeepAliveHelper.isIgnoringBatteryOptimizations(context)
+        refreshStatus()
+        onPauseOrDispose {}
+    }
+    PreferenceSwitch("后台录音省电", "息屏或切到后台时，每 200 毫秒批量读取音频。", prefs.backgroundPowerSaver) {
+        prefs.backgroundPowerSaver = it
+    }
+    PreferenceSwitch("常驻后台", "通过前台服务保持音量快捷键待命，并在白天亮屏时定期同步。", prefs.keepAliveEnabled) {
+        prefs.keepAliveEnabled = it
+        RootWatchdogManager.setKeepAliveFlag(context, it)
+        if (it) KeepAliveService.start(context) else KeepAliveService.stop(context)
+    }
+    // Battery optimization whitelist live status
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (ignoringBattery) {
+            MaterialTheme.colorScheme.tertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+        },
+        contentColor = if (ignoringBattery) {
+            MaterialTheme.colorScheme.onTertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = if (ignoringBattery) Icons.Rounded.Shield else Icons.Rounded.BatteryChargingFull,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = if (ignoringBattery) "已允许忽略电池优化" else "系统电池优化可能限制后台运行",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            if (!ignoringBattery) {
+                FilledTonalButton(
+                    onClick = { KeepAliveHelper.requestIgnoreBatteryOptimizations(context) }
+                ) {
+                    Text("一键允许")
+                }
+            }
+        }
+    }
+    OutlinedButton(onClick = { KeepAliveHelper.openOemBackgroundSettings(context) }) {
+        Text("ColorOS 后台与自启动设置")
+    }
+
+    // Root Watchdog control block
+    val rootAlive = rootStatus.isFresh()
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (rootAlive) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+        },
+        contentColor = if (rootAlive) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Root 守护",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "需要 Root 授权。定期检查录音和无障碍连接，可能增加待机耗电。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = rootKeepAlive,
+                    enabled = !rootBusy,
+                    onCheckedChange = { wantEnable ->
+                        rootBusy = true
+                        rootFeedback = if (wantEnable) "正在申请 Root 并启动独立守护…" else "正在停止 Root 守护…"
+                        rootFeedbackOk = null
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                if (wantEnable) {
+                                    RootWatchdogManager.enableAndStart(context, forceReplace = true)
+                                } else {
+                                    RootWatchdogManager.disableAndStop(context)
+                                }
+                            }
+                            rootStatus = result.status
+                            rootFeedback = result.message
+                            rootFeedbackOk = result.success
+                            if (result.success) {
+                                rootKeepAlive = wantEnable
+                                prefs.rootKeepAliveEnabled = wantEnable
+                            } else if (wantEnable) {
+                                rootKeepAlive = false
+                                prefs.rootKeepAliveEnabled = false
+                            }
+                            rootBusy = false
+                        }
+                    }
+                )
+            }
+
+            val modeLabel = when {
+                !rootAlive -> "守护未运行"
+                rootStatus.mode == "module" -> "守护运行中 · 开机模块模式 (PID ${rootStatus.watchdogPid ?: "-"})"
+                else -> "守护运行中 · 独立进程 v${rootStatus.scriptVersion} (PID ${rootStatus.watchdogPid ?: "-"})"
+            }
+            Text(
+                text = modeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (rootAlive || rootStatus.mainPid != null) {
+                val mainDesc = rootStatus.mainPid?.let { "主进程 $it (OOM ${rootStatus.mainOom.ifBlank { "?" }})" } ?: "主进程未运行"
+                val a11yDesc = if (rootStatus.a11yBound) "无障碍已绑定" else "无障碍未绑定/重连中"
+                val cgDesc = if (rootStatus.wdCgroup == "/") " · 已脱离App cgroup" else ""
+                Text(
+                    text = "$mainDesc · $a11yDesc$cgDesc",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = "已拉活后台 ${rootStatus.healReviveCount} 次 · 修复无障碍 ${rootStatus.healA11yCount} 次 · 录音续录 ${rootStatus.healRecCount} 次" +
+                        if (rootStatus.recordingGuard) " · 录音护盾激活" else "",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            if (rootFeedback.isNotBlank()) {
+                Text(
+                    text = rootFeedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when (rootFeedbackOk) {
+                        true -> MaterialTheme.colorScheme.primary
+                        false -> MaterialTheme.colorScheme.error
+                        null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    enabled = !rootBusy,
+                    onClick = {
+                        rootBusy = true
+                        rootFeedback = "正在执行 Root 白名单/OOM/无障碍自检加固…"
+                        rootFeedbackOk = null
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                RootWatchdogManager.runOneShotHeal(context)
+                            }
+                            rootStatus = result.status
+                            rootFeedback = result.message
+                            rootFeedbackOk = result.success
+                            rootBusy = false
+                        }
+                    }
+                ) {
+                    Text("立即检查")
+                }
+                OutlinedButton(
+                    enabled = !rootBusy,
+                    onClick = {
+                        refreshStatus()
+                    }
+                ) {
+                    Text("刷新状态")
+                }
+            }
+        }
+    }
+}

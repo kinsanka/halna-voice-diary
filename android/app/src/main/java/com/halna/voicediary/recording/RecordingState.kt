@@ -15,6 +15,8 @@ data class LiveRecordingUiState(
 object RecordingStateHolder {
     private const val WAVE_BARS = 24
     private val waveLock = Any()
+    private val _waveRevision = MutableStateFlow(0L)
+    val waveRevision = _waveRevision.asStateFlow()
     private val waveRing = FloatArray(WAVE_BARS) { 0.08f }
 
     @Volatile
@@ -27,6 +29,7 @@ object RecordingStateHolder {
         synchronized(waveLock) {
             System.arraycopy(waveRing, 1, waveRing, 0, WAVE_BARS - 1)
             waveRing[WAVE_BARS - 1] = norm.coerceIn(0.06f, 1f)
+            _waveRevision.value++
         }
     }
 

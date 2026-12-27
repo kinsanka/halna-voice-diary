@@ -19,12 +19,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halna.voicediary.data.RecordingEntry
 import com.halna.voicediary.recording.RecordingStateHolder
 import java.time.LocalDate
@@ -43,10 +40,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/**
- * Hardware-accelerated, zero-recomposition 60/120fps Canvas waveform visualizer.
- * Smoothly interpolates 24 bars purely in the draw phase without triggering layout passes.
- */
+/** Redraw on audio samples instead of continuously requesting display frames. */
 @Composable
 fun LiveWaveformBars(
     isRecording: Boolean,
@@ -54,50 +48,16 @@ fun LiveWaveformBars(
     modifier: Modifier = Modifier
 ) {
     val barCount = 24
-    val targetBars = remember { FloatArray(barCount) { 0.12f } }
-    val displayBars = remember { FloatArray(barCount) { 0.12f } }
-    var frameTick by remember { mutableLongStateOf(0L) }
-
-    LaunchedEffect(isRecording) {
-        if (!isRecording) {
-            targetBars.fill(0.12f)
-            // Settle smoothly back to idle line
-            repeat(18) {
-                withFrameNanos { ts ->
-                    for (i in 0 until barCount) {
-                        displayBars[i] += (0.12f - displayBars[i]) * 0.22f
-                    }
-                    frameTick = ts
-                }
-            }
-            displayBars.fill(0.12f)
-            frameTick += 1L
-        } else {
-            var lastTs = 0L
-            while (true) {
-                withFrameNanos { ts ->
-                    val dt = if (lastTs == 0L) 1f / 60f else ((ts - lastTs) / 1_000_000_000f).coerceIn(0.002f, 0.05f)
-                    lastTs = ts
-                    val alpha = (1f - kotlin.math.exp(-15f * dt)).coerceIn(0.08f, 0.55f)
-                    RecordingStateHolder.copyWaveformInto(targetBars)
-                    for (i in 0 until barCount) {
-                        val t = targetBars[i].coerceIn(0.10f, 1f)
-                        displayBars[i] += (t - displayBars[i]) * alpha
-                    }
-                    frameTick = ts
-                }
-            }
-        }
-    }
+    val displayBars = remember(isRecording) { FloatArray(barCount) { 0.12f } }
+    val revision = if (isRecording) RecordingStateHolder.waveRevision.collectAsStateWithLifecycle() else null
 
     Canvas(
         modifier = modifier
             .fillMaxWidth()
             .height(44.dp)
     ) {
-        // Read frameTick inside draw lambda ONLY -> invalidates draw phase without recomposing!
-        val unusedTick = frameTick
-        if (unusedTick < 0L) return@Canvas
+        // Read the revision in the draw phase, without recomposing the surrounding card.
+        revision?.value?.let { RecordingStateHolder.copyWaveformInto(displayBars) }
 
         val gapPx = 4.dp.toPx()
         val barWidth = ((size.width - gapPx * (barCount - 1)) / barCount).coerceAtLeast(2f)

@@ -5,18 +5,23 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.halna.voicediary.MainActivity
 import com.halna.voicediary.R
 import com.halna.voicediary.VoiceDiaryApp
 import com.halna.voicediary.data.AppDebugLog
+import java.time.LocalTime
+import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,28 +30,36 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.LocalTime
-import java.time.ZoneId
 
-/**
- * Ultra-lightweight resident foreground service running in the main process.
- * Displays a low-priority silent notification when enabled and triggers lightweight
- * daytime usage-stats sync pings without sharing a process with AccessibilityService.
- */
+/** Keeps the shortcut available. Periodic telemetry only runs while the screen is on. */
 class KeepAliveService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var usagePingJob: Job? = null
+
+    private val zone = ZoneId.of("Asia/Shanghai")
+    private var nextDue = SystemClock.elapsedRealtime() + UsageSchedule.INTERVAL_MS
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) usagePingJob?.cancel()
+            else startUsagePingLoop()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onDestroy() {
         usagePingJob?.cancel()
+        unregisterReceiver(screenReceiver)
         scope.cancel()
         super.onDestroy()
     }
@@ -100,18 +113,17 @@ class KeepAliveService : Service() {
     private fun startUsagePingLoop() {
         if (usagePingJob?.isActive == true) return
         usagePingJob = scope.launch {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            while (isActive) {
-                delay(10 * 60 * 1000L) // every 10 min (daytime + screen-on only; diff-throttled & passive GPS)
-                val now = LocalTime.now(ZoneId.of("Asia/Shanghai"))
-                val inQuiet = now.hour in 1..6 || (now.hour == 0 && now.minute >= 30) || (now.hour == 7 && now.minute < 30)
-                val screenOn = pm?.isInteractive == true
-                // Only wake main process & network when screen is actually on during daytime
-                if (!inQuiet && screenOn) {
-                    val ping = Intent(UsageSyncReceiver.ACTION_SYNC_USAGE).apply {
-                        setPackage(packageName)
-                    }
-                    runCatching { sendBroadcast(ping) }
+            val pm = getSystemService(PowerManager::class.java)
+            while (isActive && pm?.isInteractive == true) {
+                val wait = UsageSchedule.delayMs(LocalTime.now(zone), nextDue - SystemClock.elapsedRealtime())
+                if (wait > 0) {
+                    delay(wait)
+                    continue
+                }
+                nextDue = SystemClock.elapsedRealtime() + UsageSchedule.INTERVAL_MS
+                val app = application as VoiceDiaryApp
+                if (app.hasRepository() && app.repository.prefs.isServerConfiguredFlow.value) {
+                    app.repository.triggerUsageSync()
                 }
             }
         }

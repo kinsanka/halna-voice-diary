@@ -10,13 +10,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.halna.voicediary.data.AppUpdater
 import com.halna.voicediary.data.RecordingEntry
@@ -62,9 +62,9 @@ class MainActivity : ComponentActivity() {
 
     private val lifePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { grants ->
         refreshLifePermissionStates()
-        repo.triggerLifeSync()
+        if (grants.values.any { it }) repo.triggerLifeSync(permissionGranted = true)
     }
 
     private val healthConnectLauncher = registerForActivityResult(
@@ -72,13 +72,12 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         hasHealthConnectPermission = granted.isNotEmpty()
         refreshLifePermissionStates()
-        repo.triggerLifeSync()
+        if (granted.isNotEmpty()) repo.triggerLifeSync(permissionGranted = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        requestHighRefreshRate()
         applyScreenSecurity(repo.prefs.screenSecurityEnabled)
         applyExcludeFromRecents(repo.prefs.excludeFromRecents)
 
@@ -107,14 +106,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             VoiceDiaryTheme {
-                val recordings by repo.recordings.collectAsState()
-                val coachOverview by repo.coachOverview.collectAsState()
-                val lifeOverview by repo.lifeOverview.collectAsState()
-                val playbackState by player.state.collectAsState()
-                val uploadProgress by repo.uploadProgress.collectAsState()
-                val health by repo.health.collectAsState()
-                val isSyncing by repo.isSyncing.collectAsState()
-                val isServerConfigured by repo.prefs.isServerConfiguredFlow.collectAsState()
+                val recordings by repo.recordings.collectAsStateWithLifecycle()
+                val coachOverview by repo.coachOverview.collectAsStateWithLifecycle()
+                val lifeOverview by repo.lifeOverview.collectAsStateWithLifecycle()
+                val playbackState by player.state.collectAsStateWithLifecycle()
+                val uploadProgress by repo.uploadProgress.collectAsStateWithLifecycle()
+                val health by repo.health.collectAsStateWithLifecycle()
+                val isSyncing by repo.isSyncing.collectAsStateWithLifecycle()
+                val isServerConfigured by repo.prefs.isServerConfiguredFlow.collectAsStateWithLifecycle()
 
                 var selectedClientId by remember { mutableStateOf<String?>(null) }
                 var showSettings by remember { mutableStateOf(false) }
@@ -323,30 +322,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         permissionLauncher.launch(perms.toTypedArray())
-    }
-
-    private fun requestHighRefreshRate() {
-        runCatching {
-            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                display
-            } else {
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay
-            } ?: return
-            val currentMode = activeDisplay.mode
-            val bestMode = activeDisplay.supportedModes
-                .filter {
-                    it.physicalWidth == currentMode.physicalWidth &&
-                        it.physicalHeight == currentMode.physicalHeight
-                }
-                .maxByOrNull { it.refreshRate }
-                ?: return
-            if (bestMode.refreshRate > currentMode.refreshRate || bestMode.modeId != currentMode.modeId) {
-                val lp = window.attributes
-                lp.preferredDisplayModeId = bestMode.modeId
-                window.attributes = lp
-            }
-        }
     }
 
     private fun applyScreenSecurity(enabled: Boolean) {

@@ -566,7 +566,7 @@ class RecordingRepository(context: Context) {
     private var lastHealthCheckMs: Long = 0L
 
     @Volatile
-    private var lastTelemetryCollectMs: Long = 0L
+    private var lastTelemetryCollectMs: Long? = null
 
     @Volatile
     private var lastUsageUploadSig: String = ""
@@ -596,34 +596,24 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    fun triggerLifeSync(forceFreshGps: Boolean = false) {
+    fun triggerLifeSync(forceFreshGps: Boolean = false, permissionGranted: Boolean = false) {
         scope.launch {
-            syncAllTelemetryIfDue(force = forceFreshGps)
+            syncAllTelemetryIfDue(force = forceFreshGps, permissionGranted = permissionGranted)
         }
     }
 
-    /**
-     * Unified 5-minute telemetry collector for location + weather + health + app usage + coach tasks.
-     * - Strictly rate-limited to once every 5 minutes unless [force] is true (manual refresh tap)
-     * - Automatically yields whenever an audio upload is active so telemetry NEVER competes with voice uploads
-     */
-    private suspend fun syncAllTelemetryIfDue(force: Boolean = false) {
-        if (!force) {
-            if (uploadMutex.isLocked) return
-            val elapsed = System.currentTimeMillis() - lastTelemetryCollectMs
-            if (elapsed < TELEMETRY_COOLDOWN_MS && _lifeOverview.value.currentLocation != null) {
-                return
-            }
-        }
+    // A missing location must not make every screen refresh repeat all three collectors.
+    // Permission grants can populate new data immediately without forcing a GPS fix.
+    private suspend fun syncAllTelemetryIfDue(force: Boolean = false, permissionGranted: Boolean = false) {
+        if (!force && uploadMutex.isLocked) return
         telemetryMutex.withLock {
-            val nowMs = System.currentTimeMillis()
+            val now = android.os.SystemClock.elapsedRealtime()
             if (!force) {
                 if (uploadMutex.isLocked) return@withLock
-                if (nowMs - lastTelemetryCollectMs < TELEMETRY_COOLDOWN_MS && _lifeOverview.value.currentLocation != null) {
-                    return@withLock
-                }
+                val last = lastTelemetryCollectMs
+                if (!permissionGranted && last != null && now - last < TELEMETRY_COOLDOWN_MS) return@withLock
             }
-            lastTelemetryCollectMs = nowMs
+            lastTelemetryCollectMs = now
             syncUsageSnapshotInternal(forceUpload = force)
             refreshCoachOverview()
             syncLifeTelemetryInternal(forceFreshGps = force)
