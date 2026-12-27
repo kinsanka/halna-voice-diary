@@ -165,6 +165,7 @@ fun SettingsSheet(
         prefs.excludeFromRecents = excludeFromRecents
         prefs.stopRecordingOnSwipeAway = stopOnSwipe
         prefs.captureVoiceInputText = captureVoiceInput
+        RootWatchdogManager.setKeepAliveFlag(context, keepAlive)
         RecordingForegroundService.syncConfig(context)
         if (keepAlive) {
             KeepAliveService.start(context)
@@ -626,14 +627,15 @@ fun SettingsSheet(
                     )
 
                     ListItem(
-                        headlineContent = { Text("常驻后台保活（防杀无障碍）") },
-                        supportingContent = { Text("在主进程挂低优先级静音通知并定时同步使用时长（无障碍服务已独立隔离运行，不再受此开关影响）") },
+                        headlineContent = { Text("常驻后台保活（李跳跳同款单进程）") },
+                        supportingContent = { Text("无障碍服务与主进程合并共享前台优先级，配合 Root 守护被杀后 8 秒内自动拉活并重连无障碍") },
                         trailingContent = {
                             Switch(
                                 checked = keepAlive,
                                 onCheckedChange = { enabled ->
                                     keepAlive = enabled
                                     prefs.keepAliveEnabled = enabled
+                                    RootWatchdogManager.setKeepAliveFlag(context, enabled)
                                     if (enabled) KeepAliveService.start(context) else KeepAliveService.stop(context)
                                 }
                             )
@@ -744,23 +746,24 @@ fun SettingsSheet(
                             val modeLabel = when {
                                 !rootAlive -> "守护未运行"
                                 rootStatus.mode == "module" -> "守护运行中 · 开机模块模式 (PID ${rootStatus.watchdogPid ?: "-"})"
-                                else -> "守护运行中 · 独立进程模式 (PID ${rootStatus.watchdogPid ?: "-"})"
+                                else -> "守护运行中 · 独立进程 v${rootStatus.scriptVersion} (PID ${rootStatus.watchdogPid ?: "-"})"
                             }
                             Text(
                                 text = modeLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            if (rootAlive || rootStatus.mainPid != null || rootStatus.shortcutPid != null) {
+                            if (rootAlive || rootStatus.mainPid != null) {
                                 val mainDesc = rootStatus.mainPid?.let { "主进程 $it (OOM ${rootStatus.mainOom.ifBlank { "?" }})" } ?: "主进程未运行"
-                                val scDesc = rootStatus.shortcutPid?.let { "无障碍 $it (OOM ${rootStatus.shortcutOom.ifBlank { "?" }})" } ?: "无障碍未连接"
+                                val a11yDesc = if (rootStatus.a11yBound) "无障碍已绑定" else "无障碍未绑定/重连中"
+                                val cgDesc = if (rootStatus.wdCgroup == "/") " · 已脱离App cgroup" else ""
                                 Text(
-                                    text = "$mainDesc · $scDesc",
+                                    text = "$mainDesc · $a11yDesc$cgDesc",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    text = "已自动修复无障碍 ${rootStatus.healA11yCount} 次 · 录音防杀续录 ${rootStatus.healRecCount} 次" +
-                                        if (rootStatus.recordingGuard) " · 录音防杀护盾已激活" else "",
+                                    text = "已拉活后台 ${rootStatus.healReviveCount} 次 · 修复无障碍 ${rootStatus.healA11yCount} 次 · 录音续录 ${rootStatus.healRecCount} 次" +
+                                        if (rootStatus.recordingGuard) " · 录音护盾激活" else "",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }

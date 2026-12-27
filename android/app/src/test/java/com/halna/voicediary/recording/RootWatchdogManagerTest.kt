@@ -10,47 +10,50 @@ import java.io.File
 class RootWatchdogManagerTest {
 
     @Test
-    fun parseStatusText_parsesHealthyModuleStatus() {
+    fun parseStatusText_parsesHealthyV2Status() {
         val raw = """
             running=1
-            mode=module
-            script_version=1
+            mode=app
+            script_version=2
             watchdog_pid=4321
             updated_at=1700000100
             main_pid=12345
-            shortcut_pid=12399
             main_oom=-900
-            shortcut_oom=-900
+            a11y_bound=1
             recording_guard=1
             heal_a11y_count=3
             heal_rec_count=1
+            heal_revive_count=4
             whitelist_ok=1
-            last_event=[HEAL] 检测到 :shortcut 进程掉线/无法运行，已自动重连无障碍
+            wd_cgroup=/
+            last_event=[HEAL] 检测到无障碍卡死/未绑定，已自动重连恢复正常
         """.trimIndent()
 
         val status = RootWatchdogManager.parseStatusText(raw)
         assertTrue(status.running)
-        assertEquals("module", status.mode)
-        assertEquals(1, status.scriptVersion)
+        assertEquals("app", status.mode)
+        assertEquals(2, status.scriptVersion)
         assertEquals(4321, status.watchdogPid)
         assertEquals(1700000100L, status.updatedAtSec)
         assertEquals(12345, status.mainPid)
-        assertEquals(12399, status.shortcutPid)
         assertEquals("-900", status.mainOom)
-        assertEquals("-900", status.shortcutOom)
+        assertTrue(status.a11yBound)
         assertTrue(status.recordingGuard)
         assertEquals(3, status.healA11yCount)
         assertEquals(1, status.healRecCount)
+        assertEquals(4, status.healReviveCount)
         assertTrue(status.whitelistOk)
-        assertTrue(status.lastEvent.contains("自动重连无障碍"))
+        assertEquals("/", status.wdCgroup)
+        assertTrue(status.lastEvent.contains("自动重连恢复正常"))
         assertTrue(status.isFresh(nowSec = 1700000150L))
-        assertFalse(status.isFresh(nowSec = 1700000400L))
+        assertFalse(status.isFresh(nowSec = 1700000300L))
     }
 
     @Test
     fun parseStatusText_handlesEmptyAndStopped() {
         val empty = RootWatchdogManager.parseStatusText("")
         assertFalse(empty.running)
+        assertFalse(empty.a11yBound)
         assertFalse(empty.isFresh(1700000000L))
         assertNull(empty.mainPid)
 
@@ -60,19 +63,24 @@ class RootWatchdogManagerTest {
     }
 
     @Test
-    fun watchdogScript_isValidPosixShellAndPreservesOtherAccessibilityServices() {
+    fun watchdogScript_isValidPosixShellEscapesCgroupAndPreservesOtherA11y() {
         val script = RootWatchdogManager.WATCHDOG_SCRIPT
         assertTrue(script.startsWith("#!/system/bin/sh\n"))
         assertFalse("Unescaped Kotlin interpolation found", script.contains("${'$'}{'$'}"))
+        assertTrue(script.contains("escape_app_cgroup"))
+        assertTrue(script.contains("/sys/fs/cgroup/cgroup.procs"))
+        assertTrue(script.contains("revive_process_if_needed"))
+        assertTrue(script.contains("is_a11y_truly_bound"))
         assertTrue(script.contains("oom_score_adj"))
         assertTrue(script.contains("cgroup.freeze"))
         assertTrue(script.contains("RESUME_AFTER_KILL"))
+        assertTrue(script.contains("KeepAliveService"))
         assertTrue(script.contains("VolumeShortcutAccessibilityService"))
 
         val sh = File("/bin/sh")
         if (!sh.exists()) return
 
-        val tmp = File.createTempFile("shengji_wd_test_", ".sh")
+        val tmp = File.createTempFile("shengji_wd_v2_test_", ".sh")
         try {
             tmp.writeText(script, Charsets.UTF_8)
             val syntaxProc = ProcessBuilder("/bin/sh", "-n", tmp.absolutePath)

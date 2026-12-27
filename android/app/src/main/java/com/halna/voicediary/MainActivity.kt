@@ -94,6 +94,7 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             RootWatchdogManager.ensureStateFiles(this@MainActivity)
+            RootWatchdogManager.setKeepAliveFlag(this@MainActivity, repo.prefs.keepAliveEnabled)
             RootWatchdogManager.ensureStartedIfEnabled(this@MainActivity, repo.prefs.rootKeepAliveEnabled)
         }
 

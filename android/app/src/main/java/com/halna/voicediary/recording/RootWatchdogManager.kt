@@ -1,6 +1,7 @@
 package com.halna.voicediary.recording
 
 import android.content.Context
+import android.os.Process as AndroidProcess
 import com.halna.voicediary.data.AppDebugLog
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -12,18 +13,19 @@ data class RootWatchdogStatus(
     val watchdogPid: Int? = null,
     val updatedAtSec: Long = 0L,
     val mainPid: Int? = null,
-    val shortcutPid: Int? = null,
     val mainOom: String = "",
-    val shortcutOom: String = "",
+    val a11yBound: Boolean = false,
     val recordingGuard: Boolean = false,
     val healA11yCount: Int = 0,
     val healRecCount: Int = 0,
+    val healReviveCount: Int = 0,
     val whitelistOk: Boolean = false,
+    val wdCgroup: String = "",
     val lastEvent: String = ""
 ) {
     fun isFresh(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean {
         if (!running || updatedAtSec <= 0L) return false
-        return (nowSec - updatedAtSec) in -30L..120L
+        return (nowSec - updatedAtSec) in -30L..90L
     }
 }
 
@@ -36,26 +38,30 @@ data class RootActionResult(
 /**
  * Root-level external watchdog manager (compatible with Magisk, KernelSU, and APatch).
  *
- * Launches a detached POSIX shell daemon outside the Android app process tree so ColorOS / LMKD /
- * Hans freezer cannot kill the watchdog together with the app. The watchdog:
- * 1) Keeps `com.halna.voicediary` and `:shortcut` at `oom_score_adj=-900` and thaws frozen cgroups.
- * 2) Applies Doze whitelist, AppOps background/audio/wakelock permissions, and `active` standby bucket.
- * 3) Auto-heals `VolumeShortcutAccessibilityService` when disabled or stuck in "无法运行" (dead `:shortcut`).
- * 4) Auto-recovers `RecordingForegroundService` via `am start-foreground-service` if killed mid-recording
- *    (guarded by kernel `boot_id` so reboots or manual stops never trigger unwanted recording).
+ * v2 architecture (designed to beat aggressive ColorOS / Oplus Hans / force-stop killing):
+ * 1) Escapes the app's cgroup (`/sys/fs/cgroup/uid_<uid>/`) into the root cgroup `/` and sets
+ *    its own `oom_score_adj=-1000`, so killing or force-stopping the app NEVER kills the watchdog.
+ * 2) Protects the unified single-process `com.halna.voicediary` (main + accessibility, same as
+ *    LiTiaoTiao) with `oom_score_adj=-900`, cgroup thaw, Doze whitelist, and AppOps exemptions.
+ * 3) Auto-revives `RecordingForegroundService` (mid-recording) OR `KeepAliveService` (standby)
+ *    via root `am start-foreground-service` within seconds after being killed, clearing FLAG_STOPPED.
+ * 4) Tracks real accessibility binding (`a11y_bound` = `1:<pid>`) + `dumpsys accessibility` so if
+ *    AccessibilityService ever gets stuck / crashed ("无法运行") after app revival, it immediately
+ *    rebinds ONLY `com.halna.voicediary` while strictly preserving LiTiaoTiao / GKD / other services.
  */
 object RootWatchdogManager {
 
-    const val SCRIPT_VERSION = 1
+    const val SCRIPT_VERSION = 2
     const val PACKAGE_NAME = "com.halna.voicediary"
-    const val SHORTCUT_PROCESS = "com.halna.voicediary:shortcut"
     const val A11Y_FULL = "com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
     const val A11Y_SHORT = "com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
     const val WATCHDOG_DIR_NAME = "root_watchdog"
 
     private const val SCRIPT_FILE_NAME = "shengji_watchdog.sh"
     private const val ENABLED_FILE_NAME = "enabled"
+    private const val KEEP_ALIVE_FILE_NAME = "keep_alive_enabled"
     private const val RECORDING_GUARD_FILE_NAME = "recording_active"
+    private const val A11Y_BOUND_FILE_NAME = "a11y_bound"
     private const val STATUS_FILE_NAME = "status.txt"
     private const val LOG_FILE_NAME = "watchdog.log"
 
@@ -64,7 +70,7 @@ object RootWatchdogManager {
 
     fun ensureStateFiles(context: Context): File {
         val dir = watchdogDir(context)
-        listOf(STATUS_FILE_NAME, LOG_FILE_NAME).forEach { name ->
+        listOf(STATUS_FILE_NAME, LOG_FILE_NAME, A11Y_BOUND_FILE_NAME).forEach { name ->
             val f = File(dir, name)
             if (!f.exists()) {
                 runCatching { f.createNewFile() }
@@ -86,6 +92,21 @@ object RootWatchdogManager {
         val dir = ensureStateFiles(context)
         runCatching {
             File(dir, ENABLED_FILE_NAME).writeText(if (enabled) "1\n" else "0\n", Charsets.UTF_8)
+        }
+    }
+
+    fun setKeepAliveFlag(context: Context, keepAliveEnabled: Boolean) {
+        val dir = ensureStateFiles(context)
+        runCatching {
+            File(dir, KEEP_ALIVE_FILE_NAME).writeText(if (keepAliveEnabled) "1\n" else "0\n", Charsets.UTF_8)
+        }
+    }
+
+    fun markAccessibilityBound(context: Context, bound: Boolean, pid: Int = AndroidProcess.myPid()) {
+        val dir = ensureStateFiles(context)
+        runCatching {
+            val content = if (bound) "1:$pid\n" else "0\n"
+            File(dir, A11Y_BOUND_FILE_NAME).writeText(content, Charsets.UTF_8)
         }
     }
 
@@ -146,13 +167,14 @@ object RootWatchdogManager {
             watchdogPid = map["watchdog_pid"]?.toIntOrNull(),
             updatedAtSec = map["updated_at"]?.toLongOrNull() ?: 0L,
             mainPid = map["main_pid"]?.toIntOrNull(),
-            shortcutPid = map["shortcut_pid"]?.toIntOrNull(),
             mainOom = map["main_oom"].orEmpty(),
-            shortcutOom = map["shortcut_oom"].orEmpty(),
+            a11yBound = map["a11y_bound"] == "1",
             recordingGuard = map["recording_guard"] == "1",
             healA11yCount = map["heal_a11y_count"]?.toIntOrNull() ?: 0,
             healRecCount = map["heal_rec_count"]?.toIntOrNull() ?: 0,
+            healReviveCount = map["heal_revive_count"]?.toIntOrNull() ?: 0,
             whitelistOk = map["whitelist_ok"] == "1",
+            wdCgroup = map["wd_cgroup"].orEmpty(),
             lastEvent = map["last_event"].orEmpty()
         )
     }
@@ -180,24 +202,24 @@ object RootWatchdogManager {
         if (!forceReplace && current.isFresh() && current.scriptVersion >= SCRIPT_VERSION) {
             return RootActionResult(
                 success = true,
-                message = "Root 保活守护已在运行（${if (current.mode == "module") "模块模式" else "App 模式"}）",
+                message = "Root 保活守护已在运行（${if (current.mode == "module") "模块模式" else "独立进程模式"}）",
                 status = current
             )
         }
 
-        // If module daemon is already running and fresh, prefer keeping module mode unless forceReplace
         val scriptPath = scriptFile.absolutePath
         val dataDir = watchdogDir(appCtx).absolutePath
         val replaceFlag = if (forceReplace) "--replace" else ""
         val launchCmd = buildString {
             append("chmod 755 ").append(shellQuote(scriptPath)).append(" && ")
-            append("( setsid /system/bin/sh ")
+            // Double-fork + setsid so PPID becomes 1 (init); script itself escapes app cgroup immediately
+            append("( ( setsid /system/bin/sh ")
                 .append(shellQuote(scriptPath))
                 .append(" --mode app --data-dir ")
                 .append(shellQuote(dataDir))
                 .append(" ")
                 .append(replaceFlag)
-                .append(" </dev/null >/dev/null 2>&1 & )")
+                .append(" </dev/null >/dev/null 2>&1 & ) & )")
         }
 
         val launchRes = runSuCommand(launchCmd, timeoutSec = 8)
@@ -211,22 +233,22 @@ object RootWatchdogManager {
         }
 
         // Wait briefly for the first status heartbeat written by the watchdog
-        val deadline = System.currentTimeMillis() + 3500L
+        val deadline = System.currentTimeMillis() + 4500L
         var status = readStatus(appCtx)
-        while (!status.isFresh() && System.currentTimeMillis() < deadline) {
+        while ((!status.isFresh() || status.scriptVersion < SCRIPT_VERSION) && System.currentTimeMillis() < deadline) {
             runCatching { Thread.sleep(250L) }
             status = readStatus(appCtx)
         }
 
         AppDebugLog.i(
             "ROOT_WD",
-            "Root 强力保活守护已启动",
-            "mode=${status.mode}, wdPid=${status.watchdogPid}, mainPid=${status.mainPid}, shortcutPid=${status.shortcutPid}"
+            "Root 强力保活守护 v$SCRIPT_VERSION 已启动",
+            "mode=${status.mode}, wdPid=${status.watchdogPid}, cg=${status.wdCgroup}, mainPid=${status.mainPid}, a11yBound=${status.a11yBound}"
         )
         return RootActionResult(
             success = true,
             message = if (status.isFresh()) {
-                "Root 强力保活已启动（主进程 OOM ${status.mainOom.ifBlank { "-900" }}）"
+                "Root 强力保活已启动（OOM ${status.mainOom.ifBlank { "-900" }} · 无障碍${if (status.a11yBound) "已绑定" else "重连中"}）"
             } else {
                 "Root 守护启动命令已执行，请稍候点击刷新查看状态"
             },
@@ -262,13 +284,13 @@ object RootWatchdogManager {
         val dataDir = watchdogDir(appCtx).absolutePath
         val cmd = "chmod 755 ${shellQuote(scriptFile.absolutePath)} && " +
             "/system/bin/sh ${shellQuote(scriptFile.absolutePath)} --once --data-dir ${shellQuote(dataDir)}"
-        val res = runSuCommand(cmd, timeoutSec = 12)
+        val res = runSuCommand(cmd, timeoutSec = 14)
         val status = readStatus(appCtx)
         return if (res.exitCode == 0) {
             AppDebugLog.i("ROOT_WD", "已执行一次 Root 强力加固与无障碍自检", status.lastEvent)
             RootActionResult(
                 success = true,
-                message = "加固完成：白名单、OOM -900 与无障碍服务已校验",
+                message = "加固完成：OOM ${status.mainOom.ifBlank { "-900" }} · 无障碍${if (status.a11yBound) "已正常绑定" else "已触发重连"}",
                 status = status
             )
         } else {
@@ -283,8 +305,8 @@ object RootWatchdogManager {
 
     /**
      * Non-intrusive startup check: if the user enabled Root Keep-Alive and the external watchdog
-     * (either module or app-launched) is NOT currently alive, silently start it via `su`.
-     * Never invokes `su` when the daemon is already alive and healthy!
+     * is NOT currently alive or is running an older script version, silently start/upgrade it via `su`.
+     * Never invokes `su` when the daemon is already alive and up-to-date!
      */
     fun ensureStartedIfEnabled(context: Context, enabled: Boolean) {
         if (!enabled) return
@@ -295,7 +317,7 @@ object RootWatchdogManager {
         if (current.isFresh() && current.scriptVersion >= SCRIPT_VERSION) {
             return
         }
-        enableAndStart(appCtx, forceReplace = current.mode != "module")
+        enableAndStart(appCtx, forceReplace = true)
     }
 
     private data class SuResult(
@@ -344,17 +366,17 @@ object RootWatchdogManager {
     private fun shellQuote(s: String): String = "'${s.replace("'", "'\"'\"'")}'"
 
     /**
-     * Embedded POSIX watchdog script (Android /system/bin/sh + toybox compatible).
+     * Embedded POSIX watchdog script v2 (Android /system/bin/sh + toybox compatible).
      * Identical logic to `root-module/shengji_watchdog.sh` for Magisk / KernelSU / APatch.
      */
     val WATCHDOG_SCRIPT: String = """#!/system/bin/sh
-# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog
+# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v2
 # Compatible with Magisk / KernelSU / APatch and Android /system/bin/sh (mksh + toybox)
 
-SCRIPT_VERSION=1
+SCRIPT_VERSION=2
 PKG="com.halna.voicediary"
-SHORTCUT_PROC="com.halna.voicediary:shortcut"
 REC_SVC="com.halna.voicediary/.recording.RecordingForegroundService"
+KEEP_SVC="com.halna.voicediary/.recording.KeepAliveService"
 A11Y_FULL="com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
 A11Y_SHORT="com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
 
@@ -394,19 +416,51 @@ while [ "${'$'}#" -gt 0 ]; do
 done
 
 ENABLED_FILE="${'$'}DATA_DIR/enabled"
+KEEP_ALIVE_FILE="${'$'}DATA_DIR/keep_alive_enabled"
 GUARD_FILE="${'$'}DATA_DIR/recording_active"
+A11Y_BOUND_FILE="${'$'}DATA_DIR/a11y_bound"
 STATUS_FILE="${'$'}DATA_DIR/status.txt"
 LOG_FILE="${'$'}DATA_DIR/watchdog.log"
 
 HEAL_A11Y_COUNT=0
 HEAL_REC_COUNT=0
+HEAL_REVIVE_COUNT=0
 WHITELIST_OK=0
 LAST_EVENT="watchdog_started"
-SHORTCUT_MISS_STREAK=0
 REC_SVC_MISS_STREAK=0
 LAST_A11Y_HEAL_TS=0
 LAST_REC_HEAL_TS=0
+LAST_REVIVE_TS=0
 LOOP_COUNT=0
+
+escape_app_cgroup() {
+    # CRITICAL on KernelSU / APatch / Android 12-17 cgroup v2:
+    # Migrate this watchdog OUT of /sys/fs/cgroup/uid_<app_uid>/pid_<pid>/ into root cgroup
+    # so `am force-stop` or ColorOS `killProcessGroup` NEVER kills the watchdog with the app!
+    for cg in \
+        /sys/fs/cgroup/cgroup.procs \
+        /acct/cgroup.procs \
+        /dev/cpuctl/cgroup.procs \
+        /dev/cpuset/cgroup.procs \
+        /dev/stune/cgroup.procs \
+        /dev/blkio/cgroup.procs \
+        /dev/memcg/cgroup.procs \
+        /dev/freezer/cgroup.procs \
+        /sys/fs/cgroup/freezer/cgroup.procs
+    do
+        [ -w "${'$'}cg" ] && echo "${'$'}$" > "${'$'}cg" 2>/dev/null || true
+    done
+    [ -w "/proc/${'$'}$/oom_score_adj" ] && echo -1000 > "/proc/${'$'}$/oom_score_adj" 2>/dev/null || true
+}
+
+read_self_cgroup() {
+    if [ -r "/proc/${'$'}$/cgroup" ]; then
+        cg=$(sed -n 's/^0:://p' "/proc/${'$'}$/cgroup" 2>/dev/null | head -n 1)
+        [ -n "${'$'}cg" ] && echo "${'$'}cg" || echo "/"
+    else
+        echo ""
+    fi
+}
 
 is_watchdog_pid_alive() {
     p="${'$'}1"
@@ -460,13 +514,13 @@ log_event() {
 write_status() {
     running="${'$'}1"
     main_pid="${'$'}2"
-    shortcut_pid="${'$'}3"
-    main_oom="${'$'}4"
-    shortcut_oom="${'$'}5"
-    rec_guard="${'$'}6"
-    reported_pid="${'$'}7"
+    main_oom="${'$'}3"
+    a11y_bound="${'$'}4"
+    rec_guard="${'$'}5"
+    reported_pid="${'$'}6"
     [ -n "${'$'}reported_pid" ] || reported_pid="${'$'}$"
     now_ts=$(date '+%s' 2>/dev/null || echo "0")
+    self_cg=$(read_self_cgroup)
     ensure_data_dir
     if [ ! -f "${'$'}STATUS_FILE" ]; then
         touch "${'$'}STATUS_FILE" 2>/dev/null || true
@@ -480,13 +534,14 @@ script_version=${'$'}SCRIPT_VERSION
 watchdog_pid=${'$'}reported_pid
 updated_at=${'$'}now_ts
 main_pid=${'$'}main_pid
-shortcut_pid=${'$'}shortcut_pid
 main_oom=${'$'}main_oom
-shortcut_oom=${'$'}shortcut_oom
+a11y_bound=${'$'}a11y_bound
 recording_guard=${'$'}rec_guard
 heal_a11y_count=${'$'}HEAL_A11Y_COUNT
 heal_rec_count=${'$'}HEAL_REC_COUNT
+heal_revive_count=${'$'}HEAL_REVIVE_COUNT
 whitelist_ok=${'$'}WHITELIST_OK
+wd_cgroup=${'$'}self_cg
 last_event=${'$'}LAST_EVENT
 EOF
 }
@@ -533,7 +588,6 @@ protect_pid() {
                     log_event "[THAW] 解除 PID ${'$'}pid cgroup 冻结"
                 fi
             fi
-            # Also check parent uid cgroup freeze file
             parent_cg=$(dirname "${'$'}cg_rel" 2>/dev/null)
             if [ -n "${'$'}parent_cg" ] && [ "${'$'}parent_cg" != "/" ] && [ "${'$'}parent_cg" != "." ]; then
                 pfreeze="/sys/fs/cgroup${'$'}parent_cg/cgroup.freeze"
@@ -617,55 +671,28 @@ strip_our_a11y() {
     echo "${'$'}out"
 }
 
-check_and_heal_a11y() {
-    shortcut_pid="${'$'}1"
-    force_heal="${'$'}2"
-    now_ts=$(date '+%s' 2>/dev/null || echo "0")
-
-    cur=$(settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r\n')
-    a11y_on=$(settings get secure accessibility_enabled 2>/dev/null | tr -d '\r\n')
-
-    if ! has_our_a11y "${'$'}cur" || [ "${'$'}a11y_on" != "1" ]; then
-        if [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_A11Y_HEAL_TS)) -ge 45 ]; then
-            clean=$(strip_our_a11y "${'$'}cur")
-            if [ -n "${'$'}clean" ]; then
-                next="${'$'}clean:${'$'}A11Y_FULL"
-            else
-                next="${'$'}A11Y_FULL"
-            fi
-            settings put secure enabled_accessibility_services "${'$'}next" >/dev/null 2>&1 || true
-            settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
-            LAST_A11Y_HEAL_TS="${'$'}now_ts"
-            SHORTCUT_MISS_STREAK=0
-            HEAL_A11Y_COUNT=$((HEAL_A11Y_COUNT + 1))
-            log_event "[HEAL] 无障碍服务未开启或被系统关闭，已自动恢复"
-        fi
-        return 0
+is_a11y_truly_bound() {
+    main_pid="${'$'}1"
+    [ -n "${'$'}main_pid" ] || return 1
+    [ -r "${'$'}A11Y_BOUND_FILE" ] || return 1
+    val=$(cat "${'$'}A11Y_BOUND_FILE" 2>/dev/null | tr -d '\r\n ')
+    if [ "${'$'}val" != "1:${'$'}main_pid" ]; then
+        return 1
     fi
-
-    if [ -n "${'$'}shortcut_pid" ]; then
-        SHORTCUT_MISS_STREAK=0
-        return 0
+    # Cross-check dumpsys accessibility crashedServices line just in case
+    crashed=$(dumpsys accessibility 2>/dev/null | grep -i "crashed" | grep -F "${'$'}PKG" | head -n 1)
+    if [ -n "${'$'}crashed" ]; then
+        return 1
     fi
+    return 0
+}
 
-    # Service is listed as enabled, but :shortcut process is dead ("无法运行" / crashed state)
-    SHORTCUT_MISS_STREAK=$((SHORTCUT_MISS_STREAK + 1))
-    if [ "${'$'}force_heal" = "1" ] || { [ "${'$'}SHORTCUT_MISS_STREAK" -ge 2 ] && [ $((now_ts - LAST_A11Y_HEAL_TS)) -ge 60 ]; }; then
-        without=$(strip_our_a11y "${'$'}cur")
-        settings put secure enabled_accessibility_services "${'$'}without" >/dev/null 2>&1 || true
-        sleep 1
-        if [ -n "${'$'}without" ]; then
-            restored="${'$'}without:${'$'}A11Y_FULL"
-        else
-            restored="${'$'}A11Y_FULL"
-        fi
-        settings put secure enabled_accessibility_services "${'$'}restored" >/dev/null 2>&1 || true
-        settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
-        LAST_A11Y_HEAL_TS="${'$'}now_ts"
-        SHORTCUT_MISS_STREAK=0
-        HEAL_A11Y_COUNT=$((HEAL_A11Y_COUNT + 1))
-        log_event "[HEAL] 检测到 :shortcut 进程掉线/无法运行，已自动重连无障碍"
+want_keep_alive_revive() {
+    if [ -r "${'$'}KEEP_ALIVE_FILE" ]; then
+        v=$(cat "${'$'}KEEP_ALIVE_FILE" 2>/dev/null | tr -dc '01')
+        [ "${'$'}v" = "0" ] && return 1
     fi
+    return 0
 }
 
 check_recording_guard() {
@@ -684,49 +711,132 @@ check_recording_guard() {
     echo "1"
 }
 
-check_and_recover_recording() {
+revive_process_if_needed() {
     main_pid="${'$'}1"
     rec_guard="${'$'}2"
-    if [ "${'$'}rec_guard" != "1" ]; then
+    force_heal="${'$'}3"
+    now_ts=$(date '+%s' 2>/dev/null || echo "0")
+
+    # 1) Recording mid-session kill recovery (highest priority!)
+    if [ "${'$'}rec_guard" = "1" ]; then
+        need_rec=0
+        if [ -z "${'$'}main_pid" ]; then
+            need_rec=1
+        else
+            svc_dump=$(dumpsys activity services "${'$'}REC_SVC" 2>/dev/null)
+            case "${'$'}svc_dump" in
+                *"app=ProcessRecord"*)
+                    REC_SVC_MISS_STREAK=0
+                    ;;
+                *)
+                    REC_SVC_MISS_STREAK=$((REC_SVC_MISS_STREAK + 1))
+                    if [ "${'$'}force_heal" = "1" ] || [ "${'$'}REC_SVC_MISS_STREAK" -ge 2 ]; then
+                        need_rec=1
+                    fi
+                    ;;
+            esac
+        fi
+        if [ "${'$'}need_rec" = "1" ] && { [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_REC_HEAL_TS)) -ge 10 ]; }; then
+            am start-foreground-service -n "${'$'}REC_SVC" -a "com.halna.voicediary.action.RESUME_AFTER_KILL" >/dev/null 2>&1 || true
+            LAST_REC_HEAL_TS="${'$'}now_ts"
+            REC_SVC_MISS_STREAK=0
+            HEAL_REC_COUNT=$((HEAL_REC_COUNT + 1))
+            log_event "[RECOVER] 检测到录音中途被杀，已通过 Root 自动拉起续录"
+            sleep 2
+            new_pid=$(get_proc_pid "${'$'}PKG")
+            protect_pid "${'$'}new_pid"
+            return 0
+        fi
+    else
         REC_SVC_MISS_STREAK=0
+    fi
+
+    # 2) Standby process auto-revival (like LiTiaoTiao coming right back after being killed!)
+    if [ -z "${'$'}main_pid" ] && want_keep_alive_revive; then
+        if [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_REVIVE_TS)) -ge 12 ]; then
+            # Root start-foreground-service also clears FLAG_STOPPED after a force-stop!
+            am start-foreground-service -n "${'$'}KEEP_SVC" -a "com.halna.voicediary.keepalive.START" >/dev/null 2>&1 || true
+            LAST_REVIVE_TS="${'$'}now_ts"
+            HEAL_REVIVE_COUNT=$((HEAL_REVIVE_COUNT + 1))
+            log_event "[REVIVE] 检测到声记被杀，已通过 Root 自动拉活后台"
+            sleep 2
+            new_pid=$(get_proc_pid "${'$'}PKG")
+            protect_pid "${'$'}new_pid"
+        fi
+    fi
+}
+
+check_and_heal_a11y() {
+    main_pid="${'$'}1"
+    force_heal="${'$'}2"
+    now_ts=$(date '+%s' 2>/dev/null || echo "0")
+
+    cur=$(settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r\n')
+    a11y_on=$(settings get secure accessibility_enabled 2>/dev/null | tr -d '\r\n')
+
+    if ! has_our_a11y "${'$'}cur" || [ "${'$'}a11y_on" != "1" ]; then
+        if [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_A11Y_HEAL_TS)) -ge 20 ]; then
+            clean=$(strip_our_a11y "${'$'}cur")
+            if [ -n "${'$'}clean" ]; then
+                next="${'$'}clean:${'$'}A11Y_FULL"
+            else
+                next="${'$'}A11Y_FULL"
+            fi
+            settings put secure enabled_accessibility_services "${'$'}next" >/dev/null 2>&1 || true
+            settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
+            LAST_A11Y_HEAL_TS="${'$'}now_ts"
+            HEAL_A11Y_COUNT=$((HEAL_A11Y_COUNT + 1))
+            log_event "[HEAL] 无障碍服务被系统关闭，已自动重新启用"
+            sleep 2
+        fi
         return 0
     fi
 
-    now_ts=$(date '+%s' 2>/dev/null || echo "0")
-    need_recover=0
-
-    if [ -z "${'$'}main_pid" ]; then
-        need_recover=1
-    else
-        # Main process alive; verify RecordingForegroundService is still running
-        svc_dump=$(dumpsys activity services "${'$'}REC_SVC" 2>/dev/null)
-        case "${'$'}svc_dump" in
-            *"app=ProcessRecord"*)
-                REC_SVC_MISS_STREAK=0
-                ;;
-            *)
-                REC_SVC_MISS_STREAK=$((REC_SVC_MISS_STREAK + 1))
-                if [ "${'$'}REC_SVC_MISS_STREAK" -ge 2 ]; then
-                    need_recover=1
-                fi
-                ;;
-        esac
+    # Already enabled in settings — verify it is ACTUALLY bound inside the live main process!
+    if is_a11y_truly_bound "${'$'}main_pid"; then
+        return 0
     fi
 
-    if [ "${'$'}need_recover" = "1" ] && [ $((now_ts - LAST_REC_HEAL_TS)) -ge 15 ]; then
-        am start-foreground-service -n "${'$'}REC_SVC" -a "com.halna.voicediary.action.RESUME_AFTER_KILL" >/dev/null 2>&1 || true
-        LAST_REC_HEAL_TS="${'$'}now_ts"
-        REC_SVC_MISS_STREAK=0
-        HEAL_REC_COUNT=$((HEAL_REC_COUNT + 1))
-        log_event "[RECOVER] 检测到录音中途被杀，已通过 Root 自动拉起续录"
+    # Brief 2s grace wait in case process literally just revived and onServiceConnected is in flight
+    if [ "${'$'}force_heal" != "1" ]; then
         sleep 2
-        new_pid=$(get_proc_pid "${'$'}PKG")
-        protect_pid "${'$'}new_pid"
+        main_pid=$(get_proc_pid "${'$'}PKG")
+        if is_a11y_truly_bound "${'$'}main_pid"; then
+            return 0
+        fi
+    fi
+
+    if [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_A11Y_HEAL_TS)) -ge 20 ]; then
+        # Make sure app is un-stopped before toggling accessibility, otherwise AMS refuses to bind
+        if [ -z "${'$'}main_pid" ]; then
+            am start-foreground-service -n "${'$'}KEEP_SVC" -a "com.halna.voicediary.keepalive.START" >/dev/null 2>&1 || true
+            sleep 1
+        fi
+        # Toggle ONLY our service off then back on (strictly preserving LiTiaoTiao / GKD / others!)
+        without=$(strip_our_a11y "${'$'}cur")
+        settings put secure enabled_accessibility_services "${'$'}without" >/dev/null 2>&1 || true
+        sleep 1
+        if [ -n "${'$'}without" ]; then
+            restored="${'$'}without:${'$'}A11Y_FULL"
+        else
+            restored="${'$'}A11Y_FULL"
+        fi
+        settings put secure enabled_accessibility_services "${'$'}restored" >/dev/null 2>&1 || true
+        settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
+        LAST_A11Y_HEAL_TS="${'$'}now_ts"
+        HEAL_A11Y_COUNT=$((HEAL_A11Y_COUNT + 1))
+        sleep 2
+        main_pid=$(get_proc_pid "${'$'}PKG")
+        protect_pid "${'$'}main_pid"
+        if is_a11y_truly_bound "${'$'}main_pid"; then
+            log_event "[HEAL] 检测到无障碍卡死/未绑定，已自动重连恢复正常"
+        else
+            log_event "[HEAL] 已触发无障碍重连（等待系统回调绑定）"
+        fi
     fi
 }
 
 is_screen_on() {
-    # Fast check via dumpsys power; default to 1 if uncertain
     pw=$(dumpsys power 2>/dev/null | grep -E "mWakefulness=|Display Power: state=" | head -n 2)
     case "${'$'}pw" in
         *"Awake"*|*"state=ON"*) return 0 ;;
@@ -743,41 +853,43 @@ run_cycle() {
     if [ ! -d "/data/data/${'$'}PKG" ]; then
         return 0
     fi
-    if [ "${'$'}LOOP_COUNT" -eq 0 ] || [ $((LOOP_COUNT % 20)) -eq 0 ] || [ "${'$'}force_heal" = "1" ]; then
+    if [ "${'$'}LOOP_COUNT" -eq 0 ] || [ $((LOOP_COUNT % 30)) -eq 0 ] || [ "${'$'}force_heal" = "1" ]; then
         apply_system_whitelists
     fi
 
     main_pid=$(get_proc_pid "${'$'}PKG")
-    shortcut_pid=$(get_proc_pid "${'$'}SHORTCUT_PROC")
-
     protect_pid "${'$'}main_pid"
-    protect_pid "${'$'}shortcut_pid"
 
     rec_guard=$(check_recording_guard)
-    check_and_recover_recording "${'$'}main_pid" "${'$'}rec_guard"
-    check_and_heal_a11y "${'$'}shortcut_pid" "${'$'}force_heal"
+    revive_process_if_needed "${'$'}main_pid" "${'$'}rec_guard" "${'$'}force_heal"
 
-    # Re-read PIDs & OOM after any recovery action
     main_pid=$(get_proc_pid "${'$'}PKG")
-    shortcut_pid=$(get_proc_pid "${'$'}SHORTCUT_PROC")
     protect_pid "${'$'}main_pid"
-    protect_pid "${'$'}shortcut_pid"
-    main_oom=$(read_oom "${'$'}main_pid")
-    shortcut_oom=$(read_oom "${'$'}shortcut_pid")
 
-    write_status "${'$'}reported_running" "${'$'}main_pid" "${'$'}shortcut_pid" "${'$'}main_oom" "${'$'}shortcut_oom" "${'$'}rec_guard" "${'$'}reported_pid"
+    check_and_heal_a11y "${'$'}main_pid" "${'$'}force_heal"
+
+    # Re-read final state after any revival / a11y heal
+    main_pid=$(get_proc_pid "${'$'}PKG")
+    protect_pid "${'$'}main_pid"
+    main_oom=$(read_oom "${'$'}main_pid")
+    if is_a11y_truly_bound "${'$'}main_pid"; then
+        a11y_ok=1
+    else
+        a11y_ok=0
+    fi
+
+    write_status "${'$'}reported_running" "${'$'}main_pid" "${'$'}main_oom" "${'$'}a11y_ok" "${'$'}rec_guard" "${'$'}reported_pid"
     LOOP_COUNT=$((LOOP_COUNT + 1))
 }
 
 if [ "${'$'}STOP_ONLY" = "1" ]; then
     stop_existing_watchdog
-    write_status 0 "" "" "" "" 0 ""
+    write_status 0 "" "" 0 0 ""
     log_event "[STOP] 用户已停止 Root 保活守护"
     exit 0
 fi
 
 if [ "${'$'}ONCE" = "1" ]; then
-    # Preserve existing daemon metadata if the persistent watchdog is already running
     live_running=0
     live_pid=""
     if [ -r "${'$'}PID_FILE" ]; then
@@ -789,16 +901,21 @@ if [ "${'$'}ONCE" = "1" ]; then
                 prev_mode=$(sed -n 's/^mode=//p' "${'$'}STATUS_FILE" 2>/dev/null | head -n 1)
                 prev_a11y=$(sed -n 's/^heal_a11y_count=//p' "${'$'}STATUS_FILE" 2>/dev/null | tr -dc '0-9')
                 prev_rec=$(sed -n 's/^heal_rec_count=//p' "${'$'}STATUS_FILE" 2>/dev/null | tr -dc '0-9')
+                prev_rev=$(sed -n 's/^heal_revive_count=//p' "${'$'}STATUS_FILE" 2>/dev/null | tr -dc '0-9')
                 [ -n "${'$'}prev_mode" ] && MODE="${'$'}prev_mode"
                 [ -n "${'$'}prev_a11y" ] && HEAL_A11Y_COUNT="${'$'}prev_a11y"
                 [ -n "${'$'}prev_rec" ] && HEAL_REC_COUNT="${'$'}prev_rec"
+                [ -n "${'$'}prev_rev" ] && HEAL_REVIVE_COUNT="${'$'}prev_rev"
             fi
         fi
     fi
-    log_event "[ONCE] 执行单次 Root 强力加固"
+    log_event "[ONCE] 执行单次 Root 强力加固与无障碍重连"
     run_cycle 1 "${'$'}live_running" "${'$'}live_pid"
     exit 0
 fi
+
+# Escape app cgroup FIRST before writing PID / entering loop!
+escape_app_cgroup
 
 # Single-instance guard
 if [ "${'$'}REPLACE" = "1" ]; then
@@ -813,20 +930,20 @@ fi
 echo "${'$'}$" > "${'$'}PID_FILE" 2>/dev/null || true
 chmod 644 "${'$'}PID_FILE" 2>/dev/null || true
 
-trap 'write_status 0 "" "" "" "" 0; rm -f "${'$'}PID_FILE" 2>/dev/null || true; exit 0' TERM INT
+trap 'write_status 0 "" "" 0 0 ""; rm -f "${'$'}PID_FILE" 2>/dev/null || true; exit 0' TERM INT
 
-log_event "[START] Root 保活守护已启动 (mode=${'$'}MODE, pid=${'$'}$)"
+log_event "[START] Root 保活守护 v${'$'}SCRIPT_VERSION 已启动 (mode=${'$'}MODE, pid=${'$'}$, cg=$(read_self_cgroup))"
 
 while true; do
     if [ -f "${'$'}ENABLED_FILE" ]; then
         en=$(cat "${'$'}ENABLED_FILE" 2>/dev/null | tr -dc '01')
         if [ "${'$'}en" = "0" ]; then
             if [ "${'$'}MODE" = "module" ]; then
-                write_status 0 "" "" "" "" 0
+                write_status 0 "" "" 0 0 ""
                 sleep 60
                 continue
             else
-                write_status 0 "" "" "" "" 0
+                write_status 0 "" "" 0 0 ""
                 rm -f "${'$'}PID_FILE" 2>/dev/null || true
                 log_event "[STOP] 检测到开关已关闭，守护退出"
                 exit 0
@@ -838,11 +955,11 @@ while true; do
 
     rec_guard=$(check_recording_guard)
     if [ "${'$'}rec_guard" = "1" ]; then
-        sleep 12
+        sleep 5
     elif is_screen_on; then
-        sleep 20
+        sleep 8
     else
-        sleep 35
+        sleep 25
     fi
 done
 """

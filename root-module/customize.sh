@@ -1,6 +1,6 @@
 #!/system/bin/sh
 ui_print "========================================"
-ui_print "  声记 Root 强力保活守护 (v1.3.23)"
+ui_print "  声记 Root 强力保活守护 (v1.3.24)"
 ui_print "  兼容 Magisk / KernelSU / APatch"
 ui_print "========================================"
 ui_print "- 锁定主进程与 :shortcut 无障碍 OOM -900"
