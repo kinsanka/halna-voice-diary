@@ -1,5 +1,11 @@
 package com.halna.voicediary.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
+import androidx.health.connect.client.PermissionController
+import androidx.health.connect.client.permission.HealthPermission
+import com.halna.voicediary.recording.HealthDataCollector
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -82,6 +88,7 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
         prefs::setAgentRefresh
     )
     if (agentEnabled) {
+        BackgroundHealthPermission()
         Text(
             if (connection == 0L) "需要开启常驻后台，并配置 HTTPS、配对密钥和传输加密。"
             else "仅响应状态刷新请求。手机离线或系统休眠时可能延迟。",
@@ -274,5 +281,46 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
                 }
             }
         }
+    }
+}
+
+@Composable
+@OptIn(androidx.health.connect.client.feature.ExperimentalFeatureAvailabilityApi::class)
+private fun BackgroundHealthPermission() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val permission = HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
+    var granted by remember { mutableStateOf<Boolean?>(null) }
+    var hasDataAccess by remember { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted = permission in it }
+    LifecycleResumeEffect(context) {
+        val job = scope.launch {
+            granted = null
+            if (!HealthDataCollector.isHealthConnectAvailable(context)) return@launch
+            val permissions = runCatching {
+                val client = HealthConnectClient.getOrCreate(context)
+                if (client.features.getFeatureStatus(HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND)
+                    != HealthConnectFeatures.FEATURE_STATUS_AVAILABLE) return@launch
+                client.permissionController.getGrantedPermissions()
+            }.getOrNull() ?: return@launch
+            hasDataAccess = permissions.any { it in HealthDataCollector.HEALTH_CONNECT_PERMISSIONS }
+            granted = permission in permissions
+        }
+        onPauseOrDispose { job.cancel() }
+    }
+    if (granted == null) return
+    Text(
+        if (granted == true) "已允许后台读取。心率和睡眠以健康应用的同步时间为准。"
+        else "后台刷新可能仅返回旧记录。可单独允许后台读取已授权的健康数据，不增加定时采集。",
+        style = MaterialTheme.typography.bodySmall
+    )
+    OutlinedButton(onClick = {
+        if (granted == true || !hasDataAccess) HealthDataCollector.openHealthConnectSettings(context)
+        else runCatching { launcher.launch(setOf(permission)) }
+            .onFailure { HealthDataCollector.openHealthConnectSettings(context) }
+    }) {
+        Text(if (granted == true || !hasDataAccess) "管理健康权限" else "允许后台读取健康数据")
     }
 }

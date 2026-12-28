@@ -1,6 +1,10 @@
 package com.halna.voicediary.recording
 
 import android.Manifest
+import androidx.health.connect.client.records.Record
+import com.halna.voicediary.data.AppDebugLog
+import kotlinx.coroutines.CancellationException
+import kotlin.reflect.KClass
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -125,6 +129,30 @@ object HealthDataCollector {
         }
     }
 
+    internal fun validSamples(samples: Sequence<HeartRateRecord.Sample>, start: Instant, now: Instant) =
+        samples.filter { it.time >= start && it.time <= now && it.beatsPerMinute in 30L..240L }.toList()
+
+    private suspend fun readGroup(label: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppDebugLog.w("LIFE", "Health Connect $label 读取失败 · ${e.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun <T : Record> HealthConnectClient.readAll(type: KClass<T>, range: TimeRangeFilter): List<T> {
+        val records = mutableListOf<T>()
+        var token: String? = null
+        do {
+            val page = readRecords(ReadRecordsRequest(type, timeRangeFilter = range, pageToken = token))
+            records.addAll(page.records)
+            token = page.pageToken
+        } while (token != null)
+        return records
+    }
+
     suspend fun collectToday(context: Context): LocalHealthSnapshot? = withContext(Dispatchers.IO) {
         val today = LocalDate.now(SHANGHAI)
         val todayIso = today.toString()
@@ -141,7 +169,7 @@ object HealthDataCollector {
         var usedHealthConnect = false
 
         if (isHealthConnectAvailable(context)) {
-            runCatching {
+            readGroup("连接") {
                 val client = HealthConnectClient.getOrCreate(context)
                 val granted = client.permissionController.getGrantedPermissions()
                 val dayRange = TimeRangeFilter.between(startOfDay, nowInstant)
@@ -154,7 +182,7 @@ object HealthDataCollector {
                         add(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)
                     }
                 }
-                if (metrics.isNotEmpty()) {
+                if (metrics.isNotEmpty()) readGroup("运动汇总") {
                     usedHealthConnect = true
                     val agg = client.aggregate(AggregateRequest(metrics = metrics, timeRangeFilter = dayRange))
                     agg[StepsRecord.COUNT_TOTAL]?.let { hcSteps = it.toInt().coerceAtLeast(0) }
@@ -167,7 +195,7 @@ object HealthDataCollector {
                 }
 
                 // 2) Exercise sessions today
-                if (HealthPermission.getReadPermission(ExerciseSessionRecord::class) in granted) {
+                if (HealthPermission.getReadPermission(ExerciseSessionRecord::class) in granted) readGroup("锻炼") {
                     usedHealthConnect = true
                     val resp = client.readRecords(ReadRecordsRequest(ExerciseSessionRecord::class, timeRangeFilter = dayRange))
                     val parsed = resp.records.mapNotNull { rec ->
@@ -192,28 +220,25 @@ object HealthDataCollector {
                 var restingBpm: Int? = null
                 var measuredAt = ""
 
-                if (HealthPermission.getReadPermission(HeartRateRecord::class) in granted) {
+                if (HealthPermission.getReadPermission(HeartRateRecord::class) in granted) readGroup("心率") {
                     usedHealthConnect = true
-                    val resp = client.readRecords(ReadRecordsRequest(HeartRateRecord::class, timeRangeFilter = dayRange))
-                    val samples = resp.records.flatMap { it.samples }.sortedBy { it.time }
-                    if (samples.isNotEmpty()) {
-                        val values = samples.map { it.beatsPerMinute.toInt() }.filter { it in 30..240 }
-                        if (values.isNotEmpty()) {
-                            latestBpm = values.last()
-                            minBpm = values.min()
-                            maxBpm = values.max()
-                            avgBpm = values.average().roundToInt()
-                            measuredAt = ISO_FMT.format(samples.last().time)
-                        }
+                    val samples = validSamples(client.readAll(HeartRateRecord::class, dayRange)
+                        .asSequence().flatMap { it.samples.asSequence() }, startOfDay, nowInstant)
+                    val latest = samples.maxByOrNull { it.time }
+                    if (latest != null) {
+                        val values = samples.map { it.beatsPerMinute.toInt() }
+                        latestBpm = latest.beatsPerMinute.toInt()
+                        minBpm = values.min()
+                        maxBpm = values.max()
+                        avgBpm = values.average().roundToInt()
+                        measuredAt = ISO_FMT.format(latest.time)
                     }
                 }
-                if (HealthPermission.getReadPermission(RestingHeartRateRecord::class) in granted) {
+                if (HealthPermission.getReadPermission(RestingHeartRateRecord::class) in granted) readGroup("静息心率") {
                     usedHealthConnect = true
                     val rStart = startOfDay.minus(Duration.ofHours(24))
-                    val resp = client.readRecords(
-                        ReadRecordsRequest(RestingHeartRateRecord::class, timeRangeFilter = TimeRangeFilter.between(rStart, nowInstant))
-                    )
-                    val lastRest = resp.records.maxByOrNull { it.time }
+                    val lastRest = client.readAll(RestingHeartRateRecord::class, TimeRangeFilter.between(rStart, nowInstant))
+                        .filter { it.time <= nowInstant }.maxByOrNull { it.time }
                     if (lastRest != null) {
                         restingBpm = lastRest.beatsPerMinute.toInt()
                     }
@@ -230,16 +255,11 @@ object HealthDataCollector {
                 }
 
                 // 4) Last night's sleep (sessions ending between yesterday 18:00 and now)
-                if (HealthPermission.getReadPermission(SleepSessionRecord::class) in granted) {
+                if (HealthPermission.getReadPermission(SleepSessionRecord::class) in granted) readGroup("睡眠") {
                     usedHealthConnect = true
                     val sleepWindowStart = today.minusDays(1).atTime(18, 0).atZone(SHANGHAI).toInstant()
-                    val resp = client.readRecords(
-                        ReadRecordsRequest(
-                            SleepSessionRecord::class,
-                            timeRangeFilter = TimeRangeFilter.between(sleepWindowStart, nowInstant)
-                        )
-                    )
-                    val nightSessions = resp.records.filter { it.endTime.isAfter(startOfDay.minus(Duration.ofHours(2))) }
+                    val nightSessions = client.readAll(SleepSessionRecord::class, TimeRangeFilter.between(sleepWindowStart, nowInstant))
+                        .filter { it.endTime > startOfDay.minus(Duration.ofHours(2)) && it.endTime <= nowInstant }
                     if (nightSessions.isNotEmpty()) {
                         var totalMin = 0
                         var deepMin = 0

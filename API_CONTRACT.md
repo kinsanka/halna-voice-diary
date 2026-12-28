@@ -173,7 +173,10 @@ Idempotency marker: `<!-- vd:<recording_id> -->` (if already present in a file, 
 Run `backend/.venv/bin/python backend/scripts/vd-refresh` on the host for an explicit request.
 This command returns status and timestamps only. Re-read the requested fields from the
 voice diary board after the command. An upload timestamp does not establish when a sensor
-sample was taken. Ordinary reads of the board and overview APIs never trigger collection.
+sample was taken. Use `heart_rate_measured_at` for the latest valid heart rate and
+`sleep_started_at` / `sleep_ended_at` for the reported sleep window. These can be null or
+retained from an earlier upload. The window does not establish a complete night of sleep.
+Ordinary reads of the board and overview APIs never trigger collection.
 
 The single-process server uses the existing authenticated, encrypted API under
 `/api/v1/life/refresh`. The Android device requires HTTPS, encryption, the resident

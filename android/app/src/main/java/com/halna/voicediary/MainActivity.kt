@@ -272,6 +272,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.halna.voicediary.recording.FootprintService.restoreIfNeeded(this)
         hasMicPermission = checkMicGranted()
         refreshLifePermissionStates()
         repo.triggerSync()

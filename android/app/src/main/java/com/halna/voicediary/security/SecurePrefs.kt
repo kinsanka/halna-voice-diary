@@ -78,6 +78,14 @@ class SecurePrefs(context: Context) {
     @Volatile
     private var cachedKeepAlive: Boolean = prefs.getBoolean(KEY_KEEP_ALIVE, true)
 
+    private val _automaticFootprints = MutableStateFlow(prefs.getBoolean(KEY_FOOTPRINTS, false))
+    val automaticFootprints = _automaticFootprints.asStateFlow()
+
+    fun setAutomaticFootprints(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FOOTPRINTS, enabled).apply()
+        _automaticFootprints.value = enabled
+    }
+
     // Never infer permission for remote refresh from the old local timer preference.
     private val _agentRefresh = MutableStateFlow(prefs.getBoolean(KEY_AGENT_REFRESH, false))
     val agentRefresh = _agentRefresh.asStateFlow()
@@ -148,6 +156,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim().trimEnd('/').ifBlank { DEFAULT_SERVER_URL }
             if (cleaned == cachedServerUrl) return
+            if (_automaticFootprints.value) setAutomaticFootprints(false)
             if (_agentRefresh.value) setAgentRefresh(false)
             cachedServerUrl = cleaned
             updateConfiguredFlag()
@@ -166,6 +175,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim()
             if (cleaned == cachedBearerToken) return
+            if (_automaticFootprints.value) setAutomaticFootprints(false)
             if (_agentRefresh.value) setAgentRefresh(false)
             cachedBearerToken = cleaned
             updateConfiguredFlag()
@@ -184,6 +194,7 @@ class SecurePrefs(context: Context) {
             ensureSecretsLoaded()
             val cleaned = value.trim()
             if (cleaned == cachedTransportEncKey) return
+            if (_automaticFootprints.value) setAutomaticFootprints(false)
             if (_agentRefresh.value) setAgentRefresh(false)
             cachedTransportEncKey = cleaned
             updateConfiguredFlag()
@@ -327,6 +338,7 @@ class SecurePrefs(context: Context) {
         private const val KEY_NOISE_MODE = "noise_suppression_mode"
         private const val KEY_BG_POWER_SAVER = "bg_power_saver"
         private const val KEY_KEEP_ALIVE = "keep_alive_enabled"
+        private const val KEY_FOOTPRINTS = "automatic_footprints"
         private const val KEY_AGENT_REFRESH = "agent_refresh_enabled"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive_enabled"
         private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"

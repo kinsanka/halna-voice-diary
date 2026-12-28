@@ -31,9 +31,21 @@ def test_refresh(settings):
         assert post("/finish", {"ticket": ticket, "status": "partial"})["accepted"]
         result = owner.result(2)
         assert result == {"status": "partial", "usage_uploaded_at": None,
-                          "location_recorded_at": None, "health_uploaded_at": None}
+                          "location_recorded_at": None, "health_uploaded_at": None,
+                          "heart_rate_measured_at": None, "sleep_started_at": None, "sleep_ended_at": None}
         assert not post("/finish", {"ticket": ticket, "status": "uploaded"})["accepted"]
-        assert post("", {"action": "refresh"})["status"] == "recent_request"
+        store = client.app.state.worker.store
+        measured = "2025-01-02T07:10:00+08:00"
+        bed = "2025-01-02T01:00:00+08:00"
+        wake = "2025-01-02T06:00:00+08:00"
+        store.save_health_snapshot({"heart_rate": {"latest_bpm": 70, "measured_at": measured},
+                                    "sleep": {"total_minutes": 300, "bedtime": bed, "wake_time": wake}})
+        store.save_health_snapshot({"steps": 100})
+        result = post("", {"action": "refresh"})
+        assert result["status"] == "recent_request"
+        assert result["heart_rate_measured_at"] == measured != result["health_uploaded_at"]
+        assert result["sleep_started_at"] == bed
+        assert result["sleep_ended_at"] == wake
 
 
 def test_expiry_and_coalescing():

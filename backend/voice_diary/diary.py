@@ -311,7 +311,9 @@ class Diary:
                 if isinstance(hr, dict):
                     hr_parts = []
                     if hr.get("latest_bpm") is not None:
-                        hr_parts.append(f"最新 {hr['latest_bpm']} bpm")
+                        measured = str(hr.get("measured_at") or "")
+                        label = f"{measured[5:10]} {measured[11:16]} 测得" if len(measured) >= 16 else "测量时间未知"
+                        hr_parts.append(f"{label} {hr['latest_bpm']} bpm")
                     if hr.get("min_bpm") is not None and hr.get("max_bpm") is not None:
                         hr_parts.append(f"今日范围 {hr['min_bpm']}~{hr['max_bpm']} bpm")
                     if hr.get("avg_bpm") is not None:
@@ -323,9 +325,9 @@ class Diary:
                 sl = health.get("sleep")
                 if isinstance(sl, dict) and sl.get("total_minutes") is not None:
                     tm = int(sl["total_minutes"])
-                    sl_parts = [f"总睡眠 {tm // 60}小时{tm % 60}分"]
+                    sl_parts = [f"已同步睡眠 {tm // 60}小时{tm % 60}分"]
                     if sl.get("bedtime") and sl.get("wake_time"):
-                        sl_parts.append(f"{sl['bedtime'][11:16]}~{sl['wake_time'][11:16]}")
+                        sl_parts.append(f"{sl['bedtime'][5:10]} {sl['bedtime'][11:16]}~{sl['wake_time'][5:10]} {sl['wake_time'][11:16]}")
                     stages = []
                     if sl.get("deep_minutes") is not None:
                         stages.append(f"深睡{sl['deep_minutes']}分")

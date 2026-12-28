@@ -467,7 +467,7 @@ private fun AutoFootprintControl() {
         when {
             denied -> "请在系统设置中允许声记使用位置。"
             !tracking.enabled && tracking.detail.isNotEmpty() -> tracking.detail
-            else -> "开启后在后台定位并同步到已配对服务器，可从通知停止。系统休眠时可能延迟。"
+            else -> "开启后在后台定位并同步到已配对服务器。服务中断后会尝试恢复，可在此处或通知中停止。"
         },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -695,10 +695,17 @@ private fun HealthOverviewSection(
                     val hr = health?.heartRate
                     if (hr?.latestBpm != null || hr?.restingBpm != null) {
                         Text(
-                            text = "${hr.latestBpm ?: hr.restingBpm} bpm",
+                            text = if (hr.latestBpm != null) "${hr.latestBpm} bpm" else "静息 ${hr.restingBpm} bpm",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
+                        if (hr.latestBpm != null) {
+                            Text(
+                                text = if (hr.measuredAt.length >= 16) "测于 ${hr.measuredAt.substring(5, 16).replace('T', ' ')}" else "测量时间未知",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         if (hr.minBpm != null && hr.maxBpm != null) {
                             Text(
                                 text = "范围 ${hr.minBpm}~${hr.maxBpm}",
@@ -706,7 +713,7 @@ private fun HealthOverviewSection(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (hr.restingBpm != null) {
+                        if (hr.latestBpm != null && hr.restingBpm != null) {
                             Text(
                                 text = "静息 ${hr.restingBpm} bpm",
                                 style = MaterialTheme.typography.bodySmall,
@@ -738,7 +745,7 @@ private fun HealthOverviewSection(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
-                        Text("昨晚睡眠", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("已同步睡眠", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     }
                     val sl = health?.sleep
                     if (sl != null && sl.totalMinutes > 0) {

@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Context
+import com.halna.voicediary.data.AppDebugLog
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
@@ -34,9 +37,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-data class FootprintTracking(val enabled: Boolean = false, val detail: String = "")
+data class FootprintTracking(
+    val enabled: Boolean = false,
+    val detail: String = "",
+    val paused: Boolean = false
+) {
+    fun needsRestart(optedIn: Boolean) = optedIn && (!enabled || paused)
 
-/** Started from the visible footprint card only. No boot receiver, alarm or wake lock. */
+    companion object {
+        fun interrupted(optedIn: Boolean, reason: String) =
+            if (optedIn) FootprintTracking(true, "暂停 · $reason", paused = true) else FootprintTracking()
+    }
+}
+
+/** Only restore an explicit opt-in. No boot receiver, alarm or wake lock. */
 class FootprintService : Service(), LocationListenerCompat {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val locations by lazy { getSystemService(LocationManager::class.java)!! }
@@ -45,12 +59,19 @@ class FootprintService : Service(), LocationListenerCompat {
     private val notifications by lazy { getSystemService(NotificationManager::class.java)!! }
     private val cadence = FootprintCadence()
     private var anchor: Location? = null
+    private val prefs get() = (application as VoiceDiaryApp).repository.prefs
     private var active = false
+    private var paused = false
+    private val providerChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (active && (paused || !LocationManagerCompat.isLocationEnabled(locations))) subscribe()
+        }
+    }
     private var lastResult = "等待首次定位"
     private val trigger = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent) {
             scope.launch {
-                if (!active || cadence.mode == FootprintCadence.Mode.MOVING) return@launch
+                if (!active || paused || cadence.mode == FootprintCadence.Mode.MOVING) return@launch
                 cadence.movement()
                 subscribe()
             }
@@ -60,8 +81,11 @@ class FootprintService : Service(), LocationListenerCompat {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action != START) {
+        if (intent?.action == STOP) prefs.setAutomaticFootprints(false)
+        if (!prefs.automaticFootprints.value) {
             stopTracking("")
+        } else if (!prefs.isServerConfigured() || !LocationCollector.hasLocationPermission(this)) {
+            stopTracking("请检查配对和位置权限")
         } else if (!active) {
             try {
                 notifications.createNotificationChannel(
@@ -70,18 +94,25 @@ class FootprintService : Service(), LocationListenerCompat {
                 ServiceCompat.startForeground(this, ID, notification(),
                     if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
                 active = true
+                ContextCompat.registerReceiver(this, providerChanges, IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION),
+                    ContextCompat.RECEIVER_NOT_EXPORTED)
+                AppDebugLog.i("FOOTPRINT", if (intent == null) "系统恢复足迹服务" else "启动足迹服务")
+                scope.launch {
+                    prefs.automaticFootprints.collect { if (!it && active) stopTracking("") }
+                }
                 subscribe()
-            } catch (_: Exception) {
-                stopTracking("无法启动，请检查定位权限和系统定位开关")
+            } catch (e: Exception) {
+                AppDebugLog.w("FOOTPRINT", "启动失败 · ${e.javaClass.simpleName}")
+                stopTracking("请检查定位权限并重新进入应用")
             }
-        }
-        return START_NOT_STICKY
+        } else if (paused) subscribe()
+        return if (active) START_STICKY else START_NOT_STICKY
     }
 
     private fun notification() = NotificationCompat.Builder(this, CHANNEL)
         .setSmallIcon(R.drawable.ic_footprint_location)
-        .setContentTitle("声记正在自动采集足迹")
-        .setContentText("每 ${cadence.mode.minutes} 分钟定位一次并同步到已配对服务器")
+        .setContentTitle(if (paused) "足迹采集已暂停" else "声记正在自动采集足迹")
+        .setContentText(if (paused) lastResult else "每 ${cadence.mode.minutes} 分钟定位一次并同步到已配对服务器")
         .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
         .addAction(0, "停止采集", PendingIntent.getService(this, ID,
             Intent(this, FootprintService::class.java).setAction(STOP),
@@ -91,15 +122,20 @@ class FootprintService : Service(), LocationListenerCompat {
     private fun showStatus() {
         if (!active) return
         val mode = cadence.mode
-        _state.value = FootprintTracking(true, "${mode.label} · 每 ${mode.minutes} 分钟 · $lastResult")
+        _state.value = if (paused) pendingState(lastResult)
+            else FootprintTracking(true, "${mode.label} · 每 ${mode.minutes} 分钟 · $lastResult")
     }
 
     @SuppressLint("MissingPermission")
     private fun subscribe() {
-        val provider = listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
+        val provider = if (!LocationManagerCompat.isLocationEnabled(locations)) null else listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
             .firstOrNull { runCatching { locations.isProviderEnabled(it) }.getOrDefault(false) }
-        if (provider == null || !LocationCollector.hasLocationPermission(this)) {
-            stopTracking("请开启系统定位并允许声记使用位置")
+        if (!LocationCollector.hasLocationPermission(this)) {
+            stopTracking("请允许声记使用位置")
+            return
+        }
+        if (provider == null) {
+            pauseTracking("等待系统定位恢复")
             return
         }
         try {
@@ -110,6 +146,11 @@ class FootprintService : Service(), LocationListenerCompat {
             LocationManagerCompat.removeUpdates(locations, this)
             LocationManagerCompat.requestLocationUpdates(locations, provider, request,
                 ContextCompat.getMainExecutor(this), this)
+            if (paused) {
+                AppDebugLog.i("FOOTPRINT", "定位恢复")
+                paused = false
+                lastResult = "等待定位"
+            }
             motion?.let {
                 sensors?.cancelTriggerSensor(trigger, it)
                 if (cadence.mode != FootprintCadence.Mode.MOVING) {
@@ -118,9 +159,20 @@ class FootprintService : Service(), LocationListenerCompat {
             }
             notifications.notify(ID, notification())
             showStatus()
-        } catch (_: Exception) {
-            stopTracking("定位暂不可用，请检查权限后重新开启")
+        } catch (e: Exception) {
+            AppDebugLog.w("FOOTPRINT", "定位订阅失败 · ${e.javaClass.simpleName}")
+            pauseTracking("检查系统定位或重新进入应用")
         }
+    }
+
+    private fun pauseTracking(reason: String) {
+        if (!paused) AppDebugLog.w("FOOTPRINT", reason)
+        paused = true
+        lastResult = reason
+        runCatching { LocationManagerCompat.removeUpdates(locations, this) }
+        runCatching { motion?.let { sensors?.cancelTriggerSensor(trigger, it) } }
+        showStatus()
+        runCatching { notifications.notify(ID, notification()) }
     }
 
     override fun onProviderDisabled(provider: String) {
@@ -128,7 +180,7 @@ class FootprintService : Service(), LocationListenerCompat {
     }
 
     override fun onLocationChanged(location: Location) {
-        if (!active || !LocationCollector.recentFix(location.time, System.currentTimeMillis())) return
+        if (!active || paused || !prefs.automaticFootprints.value || !LocationCollector.recentFix(location.time, System.currentTimeMillis())) return
         val now = SystemClock.elapsedRealtime()
         if (!cadence.due(now)) return
         val old = cadence.mode
@@ -138,10 +190,10 @@ class FootprintService : Service(), LocationListenerCompat {
             anchor = Location(location)
         }
         if (old != cadence.mode) subscribe()
-        if (!active) return
+        if (!active || paused) return
         val repo = (application as VoiceDiaryApp).repository
         scope.launch {
-            lastResult = try {
+            val result = try {
                 val ping = repo.saveAutomaticFootprint(location)
                 "已同步 ${ping.recordedAt.substring(11, 16)}"
             } catch (e: CancellationException) {
@@ -149,18 +201,27 @@ class FootprintService : Service(), LocationListenerCompat {
             } catch (_: Exception) {
                 "本次同步失败"
             }
+            if (!paused) lastResult = result
             showStatus()
         }
     }
 
     private fun stopTracking(message: String) {
         active = false
-        _state.value = FootprintTracking(detail = message)
+        AppDebugLog.i("FOOTPRINT", message.ifEmpty { "停止足迹采集" })
+        _state.value = pendingState(message)
         stopSelf()
     }
 
+    private fun pendingState(reason: String) =
+        FootprintTracking.interrupted(prefs.automaticFootprints.value, reason)
+
     override fun onDestroy() {
-        if (active) _state.value = FootprintTracking()
+        runCatching { unregisterReceiver(providerChanges) }
+        if (active) {
+            AppDebugLog.w("FOOTPRINT", "服务已销毁")
+            _state.value = pendingState("等待重新进入应用")
+        }
         active = false
         scope.cancel()
         runCatching { LocationManagerCompat.removeUpdates(locations, this) }
@@ -176,19 +237,37 @@ class FootprintService : Service(), LocationListenerCompat {
         private val _state = MutableStateFlow(FootprintTracking())
         val state = _state.asStateFlow()
 
-        fun setEnabled(context: Context, enabled: Boolean) {
-            val intent = Intent(context, FootprintService::class.java)
-            if (!enabled) {
-                context.stopService(intent)
-                _state.value = FootprintTracking()
-                return
+        fun restoreIfNeeded(context: Context) {
+            val prefs = (context.applicationContext as VoiceDiaryApp).repository.prefs
+            if (_state.value.needsRestart(prefs.automaticFootprints.value)) {
+                start(context)
             }
-            if (!(context.applicationContext as VoiceDiaryApp).repository.prefs.isServerConfigured()) {
+        }
+
+        fun setEnabled(context: Context, enabled: Boolean) {
+            val prefs = (context.applicationContext as VoiceDiaryApp).repository.prefs
+            if (enabled && !prefs.isServerConfigured()) {
                 _state.value = FootprintTracking(detail = "请先配对服务器")
                 return
             }
-            runCatching { ContextCompat.startForegroundService(context, intent.setAction(START)) }
-                .onFailure { _state.value = FootprintTracking(detail = "启动失败，请在应用内重试") }
+            prefs.setAutomaticFootprints(enabled)
+            if (enabled) start(context) else {
+                context.stopService(Intent(context, FootprintService::class.java))
+                _state.value = FootprintTracking()
+            }
+        }
+
+        private fun start(context: Context) {
+            if (!LocationCollector.hasLocationPermission(context)) {
+                _state.value = FootprintTracking.interrupted(true, "请恢复位置权限")
+                return
+            }
+            _state.value = FootprintTracking(true, "正在启动")
+            val intent = Intent(context, FootprintService::class.java).setAction(START)
+            runCatching { ContextCompat.startForegroundService(context, intent) }.onFailure {
+                AppDebugLog.w("FOOTPRINT", "无法启动 · ${it.javaClass.simpleName}")
+                _state.value = FootprintTracking.interrupted(true, "请重新进入应用")
+            }
         }
     }
 }

@@ -613,6 +613,7 @@ class RecordingRepository(context: Context) {
     }
 
     suspend fun refreshForAgent(): String = withContext(Dispatchers.IO) {
+        AppDebugLog.i("LIFE", "收到 Agent 按需刷新请求")
         withTimeoutOrNull(24_000L) {
             refreshOnDemand(forceFreshGps = false, permissionGranted = false, agent = true)
         } ?: "unavailable"
@@ -653,7 +654,7 @@ class RecordingRepository(context: Context) {
             val usageMin = _coachOverview.value.usageToday?.totalMinutes
             AppDebugLog.i(
                 "LIFE",
-                "按需采集：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m · 时长=${usageMin ?: "-"}m"
+                "按需采集：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"}@${health?.heartRate?.measuredAt.orEmpty()} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m@${health?.sleep?.bedtime.orEmpty()}~${health?.sleep?.wakeTime.orEmpty()} · 时长=${usageMin ?: "-"}m"
             )
         }
 

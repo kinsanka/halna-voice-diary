@@ -587,9 +587,14 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
 
     def snapshot_times():
         day = datetime.now(SHANGHAI).date().isoformat()
+        health = store.get_health_snapshot(day) or {}
+        sleep = health.get("sleep") or {}
         return {
             "usage_uploaded_at": (store.latest_usage_snapshot(day) or {}).get("updated_at"),
-            "health_uploaded_at": (store.get_health_snapshot(day) or {}).get("updated_at"),
+            "health_uploaded_at": health.get("updated_at"),
+            "heart_rate_measured_at": (health.get("heart_rate") or {}).get("measured_at") or None,
+            "sleep_started_at": sleep.get("bedtime") or None,
+            "sleep_ended_at": sleep.get("wake_time") or None,
             "location_recorded_at": (store.latest_location_ping() or {}).get("recorded_at"),
         }
 
