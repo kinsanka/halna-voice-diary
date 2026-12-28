@@ -53,10 +53,12 @@ object AppUpdater {
         .followRedirects(false)
         .build()
 
-    suspend fun checkLatestRelease(currentVersion: String = BuildConfig.VERSION_NAME): ReleaseInfo =
+    suspend fun checkLatestRelease(currentVersion: String = BuildConfig.VERSION_NAME, manual: Boolean = false): ReleaseInfo =
         withContext(Dispatchers.IO) {
+            val suffix = if (manual) "?check=${System.currentTimeMillis()}" else ""
             val req = Request.Builder()
-                .url(LATEST_RELEASE_API)
+                .url(LATEST_RELEASE_API + suffix)
+                .header("Cache-Control", "no-cache")
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "HalnaVoiceDiary/${currentVersion}")
                 .get()
@@ -72,15 +74,25 @@ object AppUpdater {
                     }
                 }
             }.getOrNull()
-            if (apiResult != null) return@withContext apiResult
+            if (apiResult != null && (!manual || apiResult.isUpdateAvailable)) return@withContext apiResult
 
             // Zero-rate-limit fallback: resolve `github.com/<owner>/<repo>/releases/latest` 302 redirect
-            checkLatestViaRedirect(currentVersion)
+            val redirect = try {
+                checkLatestViaRedirect(currentVersion, suffix)
+            } catch (e: java.io.IOException) {
+                apiResult ?: throw e
+            } catch (e: IllegalStateException) {
+                apiResult ?: throw e
+            }
+            val best = if (apiResult != null && !isNewerVersion(redirect.versionName, apiResult.versionName)) apiResult else redirect
+            check(!isNewerVersion(currentVersion, best.versionName)) { "GitHub 返回的版本低于已安装版本，请稍后重试" }
+            best
         }
 
-    private fun checkLatestViaRedirect(currentVersion: String): ReleaseInfo {
+    private fun checkLatestViaRedirect(currentVersion: String, suffix: String): ReleaseInfo {
         val req = Request.Builder()
-            .url("$RELEASES_WEB_URL/latest")
+            .url("$RELEASES_WEB_URL/latest$suffix")
+            .header("Cache-Control", "no-cache")
             .header("User-Agent", "HalnaVoiceDiary/${currentVersion}")
             .head()
             .build()
@@ -92,14 +104,14 @@ object AppUpdater {
                 throw IllegalStateException("检查更新失败，请稍后重试或前往 GitHub 发布页查看")
             }
             val tag = location.substring(idx + marker.length).substringBefore("?").substringBefore("#").trim()
-            val version = normalizeVersion(tag)
+            val version = checkedVersion(tag)
             val apkName = "ShengJi-$tag-release.apk"
             val apkUrl = "$RELEASES_WEB_URL/download/$tag/$apkName"
             return ReleaseInfo(
                 tagName = tag,
                 versionName = version,
                 title = "声记 $tag",
-                notes = "已通过 GitHub 镜像快速通道检测到版本 $tag（点击「GitHub 发布页」可查看完整更新日志）。",
+                notes = "已通过 GitHub 发布页检测到版本 $tag（点击「GitHub 发布页」可查看完整更新日志）。",
                 publishedAt = "",
                 htmlUrl = location,
                 apkName = apkName,
@@ -113,7 +125,7 @@ object AppUpdater {
     fun parseGitHubRelease(jsonStr: String, currentVersion: String): ReleaseInfo {
         val root = JSONObject(jsonStr)
         val tag = root.optString("tag_name", "").trim()
-        val version = normalizeVersion(tag)
+        val version = checkedVersion(tag)
         val title = root.optString("name", "").trim().ifBlank { tag }
         val notes = root.optString("body", "").trim()
         val publishedAt = root.optString("published_at", "").trim()
@@ -247,6 +259,12 @@ object AppUpdater {
             }
             context.startActivity(intent)
         }
+    }
+
+    internal fun checkedVersion(tag: String): String {
+        val version = normalizeVersion(tag)
+        check(version.split(".").all { it.toIntOrNull() != null }) { "GitHub 版本信息无效" }
+        return version
     }
 
     fun normalizeVersion(raw: String): String =

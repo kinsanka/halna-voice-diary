@@ -58,7 +58,6 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UpdateSheet(
-    initialRelease: ReleaseInfo? = null,
     onReleaseChecked: (ReleaseInfo) -> Unit = {},
     onDismiss: () -> Unit
 ) {
@@ -66,7 +65,7 @@ fun UpdateSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var release by remember { mutableStateOf(initialRelease) }
+    var release by remember { mutableStateOf<ReleaseInfo?>(null) }
     var checking by remember { mutableStateOf(false) }
     var checkError by remember { mutableStateOf<String?>(null) }
 
@@ -79,12 +78,17 @@ fun UpdateSheet(
     var needInstallPermission by remember { mutableStateOf(false) }
 
     fun runCheck() {
+        if (checking || downloading) return
         checking = true
+        release = null
+        downloadError = null
+        needInstallPermission = false
         checkError = null
         scope.launch {
-            runCatching { AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME) }
+            runCatching { AppUpdater.checkLatestRelease(manual = true) }
                 .onSuccess { info ->
                     AppDebugLog.i("UPDATE", "检查更新成功：最新 ${info.tagName} (当前 v${BuildConfig.VERSION_NAME})")
+                    if (downloadedApk?.name != info.apkName) downloadedApk = null
                     release = info
                     onReleaseChecked(info)
                 }
@@ -111,9 +115,7 @@ fun UpdateSheet(
     }
 
     LaunchedEffect(Unit) {
-        if (release == null) {
-            runCheck()
-        }
+        runCheck()
     }
 
     ModalBottomSheet(
@@ -377,7 +379,7 @@ fun UpdateSheet(
                 }
                 OutlinedButton(
                     onClick = {
-                        AppUpdater.openInBrowser(context, release?.htmlUrl ?: AppUpdater.RELEASES_WEB_URL)
+                        AppUpdater.openInBrowser(context, "${AppUpdater.RELEASES_WEB_URL}/latest")
                     },
                     modifier = Modifier.weight(1f)
                 ) {

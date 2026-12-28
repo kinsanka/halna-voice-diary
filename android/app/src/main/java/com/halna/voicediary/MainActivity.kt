@@ -93,7 +93,7 @@ class MainActivity : ComponentActivity() {
         hasMicPermission = checkMicGranted()
         refreshLifePermissionStates()
         lifecycleScope.launch {
-            runCatching { AppUpdater.checkLatestRelease() }.getOrNull()?.let { latestRelease = it }
+            runCatching { AppUpdater.checkLatestRelease() }.getOrNull()?.let { if (latestRelease == null) latestRelease = it }
         }
 
         if (repo.prefs.keepAliveEnabled) {
@@ -241,7 +241,6 @@ class MainActivity : ComponentActivity() {
 
                 if (showUpdater) {
                     UpdateSheet(
-                        initialRelease = latestRelease,
                         onReleaseChecked = { info -> latestRelease = info },
                         onDismiss = { showUpdater = false }
                     )
