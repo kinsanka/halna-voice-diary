@@ -22,6 +22,8 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -152,6 +154,19 @@ class RecordingForegroundService : Service() {
             }
             ACTION_TOGGLE -> {
                 val vibrate = intent.getBooleanExtra(EXTRA_VIBRATE, true)
+                val source = intent.getStringExtra(EXTRA_TRIGGER_SOURCE) ?: "app"
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val prevElapsed = lastToggleHandledElapsedMs.get()
+                if (prevElapsed > 0L && nowElapsed - prevElapsed < TOGGLE_DEBOUNCE_MS) {
+                    AppDebugLog.i("REC", "忽略重复按键切换 (source=$source, gap=${nowElapsed - prevElapsed}ms)")
+                    if (!isRecordingActive.get()) {
+                        safelyFinishDuplicateForegroundStart()
+                    }
+                    return START_NOT_STICKY
+                }
+                lastToggleHandledElapsedMs.set(nowElapsed)
+                RootWatchdogManager.markShortcutHandled(this)
+                AppDebugLog.i("REC", "快捷键触发录音切换 (source=$source, active=${isRecordingActive.get()})")
                 if (isRecordingActive.get()) {
                     stopAllAndShutdown(vibrate = vibrate, reason = "已停止录音 · 此前录音已自动保留")
                 } else {
@@ -458,7 +473,7 @@ class RecordingForegroundService : Service() {
         runCatching { unregisterReceiver(micStateRequestReceiver) }
     }
 
-    private fun stopAudioRecordHardware() {
+    private fun stopAudioRecordHardware(releaseWakeLock: Boolean = true) {
         unregisterMicSilenceCallback()
         unregisterMicStateRequestReceiver()
         trackedSessionId = -1
@@ -471,7 +486,39 @@ class RecordingForegroundService : Service() {
             runCatching { ar.release() }
         }
         releaseAudioEffects()
-        releaseRecordingWakeLock()
+        if (releaseWakeLock) {
+            releaseRecordingWakeLock()
+        }
+    }
+
+    private fun acquireShutdownWakeLock() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HalnaVoiceDiary:RecordingLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            wakeLock?.acquire(25_000L)
+        }
+    }
+
+    private fun safelyFinishDuplicateForegroundStart() {
+        runCatching {
+            val notif = buildNotification("快捷键已响应")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        stopSelf()
     }
 
     private fun runCaptureLoop(ar: AudioRecord, initialNoiseMode: Int) {
@@ -760,7 +807,8 @@ class RecordingForegroundService : Service() {
         RootWatchdogManager.clearRecordingActive(this)
         val stoppingToken = sessionToken.get()
         manualSplitRequested = false
-        stopAudioRecordHardware()
+        acquireShutdownWakeLock()
+        stopAudioRecordHardware(releaseWakeLock = false)
         val threadToJoin = captureThread
 
         if (vibrate) pulseVibrate(2)
@@ -770,28 +818,34 @@ class RecordingForegroundService : Service() {
         // Release mic & allow immediate restart right after PCM handoff (~30ms), while still
         // keeping the process alive until background M4A encode finishes if no new session started.
         Thread({
-            runCatching { threadToJoin?.join(1500) }
-            if (sessionToken.get() == stoppingToken) {
-                captureThread = null
-                isRecordingActive.set(false)
-                isStopping.set(false)
-            }
-            val pendingJob = lastEncodeJob
-            if (pendingJob != null) {
-                val deadline = System.currentTimeMillis() + 20_000L
-                while (pendingJob.isActive && System.currentTimeMillis() < deadline) {
-                    if (sessionToken.get() != stoppingToken) return@Thread
-                    runCatching { Thread.sleep(40) }
+            try {
+                runCatching { threadToJoin?.join(1500) }
+                if (sessionToken.get() == stoppingToken) {
+                    captureThread = null
+                    isRecordingActive.set(false)
+                    isStopping.set(false)
                 }
-            }
-            if (sessionToken.get() == stoppingToken && !isRecordingActive.get()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                } else {
-                    @Suppress("DEPRECATION")
-                    runCatching { stopForeground(true) }
+                val pendingJob = lastEncodeJob
+                if (pendingJob != null) {
+                    val deadline = System.currentTimeMillis() + 20_000L
+                    while (pendingJob.isActive && System.currentTimeMillis() < deadline) {
+                        if (sessionToken.get() != stoppingToken) return@Thread
+                        runCatching { Thread.sleep(40) }
+                    }
                 }
-                stopSelf()
+                if (sessionToken.get() == stoppingToken && !isRecordingActive.get()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        runCatching { stopForeground(true) }
+                    }
+                    stopSelf()
+                }
+            } finally {
+                if (sessionToken.get() == stoppingToken && !isRecordingActive.get()) {
+                    releaseRecordingWakeLock()
+                }
             }
         }, "vd-shutdown").start()
     }
@@ -807,8 +861,13 @@ class RecordingForegroundService : Service() {
                 @Suppress("DEPRECATION")
                 getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             } ?: return
-            val pattern = if (count <= 1) longArrayOf(0, 70) else longArrayOf(0, 60, 80, 60)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val pattern = if (count <= 1) longArrayOf(0, 80) else longArrayOf(0, 65, 85, 65)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_ALARM)
+                    .build()
+                vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1), attrs)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
             } else {
                 @Suppress("DEPRECATION")
@@ -892,6 +951,7 @@ class RecordingForegroundService : Service() {
         const val ACTION_REQUEST_MIC_STATE = "com.halna.voicediary.action.REQUEST_MIC_STATE"
 
         const val EXTRA_VIBRATE = "extra_vibrate"
+        const val EXTRA_TRIGGER_SOURCE = "extra_trigger_source"
         const val EXTRA_RECORDING = "extra_recording"
         const val EXTRA_SILENCED = "extra_silenced"
         const val EXTRA_CAPTURE_DICTATION = "extra_capture_dictation"
@@ -935,10 +995,14 @@ class RecordingForegroundService : Service() {
             runCatching { context.startService(intent) }
         }
 
-        fun toggle(context: Context, vibrate: Boolean = true) {
+        private const val TOGGLE_DEBOUNCE_MS = 1_200L
+        private val lastToggleHandledElapsedMs = AtomicLong(0L)
+
+        fun toggle(context: Context, vibrate: Boolean = true, source: String = "app") {
             val intent = Intent(context, RecordingForegroundService::class.java).apply {
                 action = ACTION_TOGGLE
                 putExtra(EXTRA_VIBRATE, vibrate)
+                putExtra(EXTRA_TRIGGER_SOURCE, source)
             }
             if (RecordingStateHolder.state.value.isRecording) {
                 runCatching { context.startService(intent) }

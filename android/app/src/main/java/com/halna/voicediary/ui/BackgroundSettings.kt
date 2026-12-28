@@ -177,7 +177,7 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "需要 Root 授权。息屏后仍定期检查，独立于上方同步开关。关闭可减少待机耗电，但会失去 Root 自动恢复。",
+                        text = "需要 Root 授权。支持息屏物理音量键盲录（零轮询内核监听），并在后台自动防杀与恢复无障碍。关闭可减少待机巡检耗电，但会失去息屏按键与自动恢复。",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -229,6 +229,16 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
                 val cgDesc = if (rootStatus.wdCgroup == "/") " · 已脱离App cgroup" else ""
                 Text(
                     text = "$mainDesc · $a11yDesc$cgDesc",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                val keymonDesc = if (rootStatus.keymonAlive) {
+                    val devPart = rootStatus.keymonDevs.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    "息屏按键监听运行中$devPart · 已触发 ${rootStatus.keymonTriggerCount} 次"
+                } else {
+                    "息屏按键监听未运行"
+                }
+                Text(
+                    text = keymonDesc,
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(

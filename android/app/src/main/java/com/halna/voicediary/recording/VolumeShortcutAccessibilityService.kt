@@ -143,12 +143,17 @@ class VolumeShortcutAccessibilityService : AccessibilityService() {
                 if (event.repeatCount > 0) return false
                 if (code == KeyEvent.KEYCODE_VOLUME_UP) volUpDownAt = now
                 if (code == KeyEvent.KEYCODE_VOLUME_DOWN) volDownDownAt = now
-                if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 500L) {
-                    if (now - lastTriggerAt > 600L) {
+                if (volUpDownAt > 0 && volDownDownAt > 0 && kotlin.math.abs(volUpDownAt - volDownDownAt) <= 600L) {
+                    if (now - lastTriggerAt > 800L) {
                         lastTriggerAt = now
                         volUpDownAt = 0L
                         volDownDownAt = 0L
-                        RecordingForegroundService.toggle(applicationContext, vibrate = true)
+                        RootWatchdogManager.markShortcutHandled(applicationContext)
+                        RecordingForegroundService.toggle(
+                            applicationContext,
+                            vibrate = true,
+                            source = "a11y"
+                        )
                         return true
                     }
                 }

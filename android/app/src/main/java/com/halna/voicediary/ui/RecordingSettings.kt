@@ -143,7 +143,12 @@ internal fun PrivacySettings(prefs: SecurePrefs, screenSecurity: (Boolean) -> Un
 @Composable
 internal fun ShortcutSettings() {
     val context = LocalContext.current
-    Text("开启声记无障碍服务后，同时按音量加和音量减即可开始或停止录音。")
+    Text("亮屏时通过无障碍服务，同时按音量加和音量减即可开始或停止录音。")
+    Text(
+        text = "息屏后 Android 系统会拦截无障碍按键事件；开启「后台与省电 → Root 守护」后，将通过零轮询内核监听支持息屏盲录与震动反馈。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)

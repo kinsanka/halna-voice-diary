@@ -21,6 +21,9 @@ data class RootWatchdogStatus(
     val healReviveCount: Int = 0,
     val whitelistOk: Boolean = false,
     val wdCgroup: String = "",
+    val keymonAlive: Boolean = false,
+    val keymonDevs: String = "",
+    val keymonTriggerCount: Int = 0,
     val lastEvent: String = ""
 ) {
     fun isFresh(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean {
@@ -51,7 +54,7 @@ data class RootActionResult(
  */
 object RootWatchdogManager {
 
-    const val SCRIPT_VERSION = 2
+    const val SCRIPT_VERSION = 3
     const val PACKAGE_NAME = "com.halna.voicediary"
     const val A11Y_FULL = "com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
     const val A11Y_SHORT = "com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
@@ -62,6 +65,9 @@ object RootWatchdogManager {
     private const val KEEP_ALIVE_FILE_NAME = "keep_alive_enabled"
     private const val RECORDING_GUARD_FILE_NAME = "recording_active"
     private const val A11Y_BOUND_FILE_NAME = "a11y_bound"
+    private const val LAST_TOGGLE_FILE_NAME = "last_toggle_ts"
+    private const val KEYMON_DEVS_FILE_NAME = "keymon_devs"
+    private const val KEYMON_COUNT_FILE_NAME = "keymon_count"
     private const val STATUS_FILE_NAME = "status.txt"
     private const val LOG_FILE_NAME = "watchdog.log"
 
@@ -70,7 +76,14 @@ object RootWatchdogManager {
 
     fun ensureStateFiles(context: Context): File {
         val dir = watchdogDir(context)
-        listOf(STATUS_FILE_NAME, LOG_FILE_NAME, A11Y_BOUND_FILE_NAME).forEach { name ->
+        listOf(
+            STATUS_FILE_NAME,
+            LOG_FILE_NAME,
+            A11Y_BOUND_FILE_NAME,
+            LAST_TOGGLE_FILE_NAME,
+            KEYMON_DEVS_FILE_NAME,
+            KEYMON_COUNT_FILE_NAME
+        ).forEach { name ->
             val f = File(dir, name)
             if (!f.exists()) {
                 runCatching { f.createNewFile() }
@@ -107,6 +120,13 @@ object RootWatchdogManager {
         runCatching {
             val content = if (bound) "1:$pid\n" else "0\n"
             File(dir, A11Y_BOUND_FILE_NAME).writeText(content, Charsets.UTF_8)
+        }
+    }
+
+    fun markShortcutHandled(context: Context, nowSec: Long = System.currentTimeMillis() / 1000L) {
+        val dir = ensureStateFiles(context)
+        runCatching {
+            File(dir, LAST_TOGGLE_FILE_NAME).writeText("$nowSec\n", Charsets.UTF_8)
         }
     }
 
@@ -175,6 +195,9 @@ object RootWatchdogManager {
             healReviveCount = map["heal_revive_count"]?.toIntOrNull() ?: 0,
             whitelistOk = map["whitelist_ok"] == "1",
             wdCgroup = map["wd_cgroup"].orEmpty(),
+            keymonAlive = map["keymon_alive"] == "1",
+            keymonDevs = map["keymon_devs"].orEmpty(),
+            keymonTriggerCount = map["keymon_trigger_count"]?.toIntOrNull() ?: 0,
             lastEvent = map["last_event"].orEmpty()
         )
     }
@@ -366,14 +389,15 @@ object RootWatchdogManager {
     private fun shellQuote(s: String): String = "'${s.replace("'", "'\"'\"'")}'"
 
     /**
-     * Embedded POSIX watchdog script v2 (Android /system/bin/sh + toybox compatible).
+     * Embedded POSIX watchdog script v3 (Android /system/bin/sh + toybox compatible).
      * Identical logic to `root-module/shengji_watchdog.sh` for Magisk / KernelSU / APatch.
      */
     val WATCHDOG_SCRIPT: String = """#!/system/bin/sh
-# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v2
+# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v3
 # Compatible with Magisk / KernelSU / APatch and Android /system/bin/sh (mksh + toybox)
 
-SCRIPT_VERSION=2
+SCRIPT_VERSION=3
+SELF_SCRIPT="${'$'}0"
 PKG="com.halna.voicediary"
 REC_SVC="com.halna.voicediary/.recording.RecordingForegroundService"
 KEEP_SVC="com.halna.voicediary/.recording.KeepAliveService"
@@ -383,9 +407,12 @@ A11Y_SHORT="com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
 MODE="app"
 DATA_DIR="/data/data/com.halna.voicediary/files/root_watchdog"
 PID_FILE="/data/local/tmp/shengji_keepalive.pid"
+KEYMON_PID_FILE="/data/local/tmp/shengji_keymon.pid"
+KEYMON_CHILDREN_FILE="/data/local/tmp/shengji_keymon_children.pid"
 REPLACE=0
 ONCE=0
 STOP_ONLY=0
+KEYMON_ONLY=0
 
 while [ "${'$'}#" -gt 0 ]; do
     case "${'$'}1" in
@@ -409,6 +436,10 @@ while [ "${'$'}#" -gt 0 ]; do
             STOP_ONLY=1
             shift
             ;;
+        --keymon)
+            KEYMON_ONLY=1
+            shift
+            ;;
         *)
             shift
             ;;
@@ -419,6 +450,9 @@ ENABLED_FILE="${'$'}DATA_DIR/enabled"
 KEEP_ALIVE_FILE="${'$'}DATA_DIR/keep_alive_enabled"
 GUARD_FILE="${'$'}DATA_DIR/recording_active"
 A11Y_BOUND_FILE="${'$'}DATA_DIR/a11y_bound"
+LAST_TOGGLE_FILE="${'$'}DATA_DIR/last_toggle_ts"
+KEYMON_DEVS_FILE="${'$'}DATA_DIR/keymon_devs"
+KEYMON_COUNT_FILE="${'$'}DATA_DIR/keymon_count"
 STATUS_FILE="${'$'}DATA_DIR/status.txt"
 LOG_FILE="${'$'}DATA_DIR/watchdog.log"
 
@@ -431,6 +465,7 @@ REC_SVC_MISS_STREAK=0
 LAST_A11Y_HEAL_TS=0
 LAST_REC_HEAL_TS=0
 LAST_REVIVE_TS=0
+LAST_KEYMON_START_TS=0
 LOOP_COUNT=0
 
 escape_app_cgroup() {
@@ -474,7 +509,40 @@ is_watchdog_pid_alive() {
     esac
 }
 
+is_keymon_pid_alive() {
+    p="${'$'}1"
+    [ -n "${'$'}p" ] || return 1
+    [ -d "/proc/${'$'}p" ] || return 1
+    [ -r "/proc/${'$'}p/cmdline" ] || return 1
+    cmd=$(tr '\0' ' ' < "/proc/${'$'}p/cmdline" 2>/dev/null)
+    case "${'$'}cmd" in
+        *shengji_watchdog*--keymon*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+stop_existing_keymon() {
+    if [ -r "${'$'}KEYMON_CHILDREN_FILE" ]; then
+        for cp in $(cat "${'$'}KEYMON_CHILDREN_FILE" 2>/dev/null); do
+            cp=$(echo "${'$'}cp" | tr -dc '0-9')
+            [ -n "${'$'}cp" ] && kill "${'$'}cp" 2>/dev/null || true
+        done
+    fi
+    if [ -r "${'$'}KEYMON_PID_FILE" ]; then
+        old_kp=$(cat "${'$'}KEYMON_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "${'$'}old_kp" ] && [ "${'$'}old_kp" != "${'$'}${'$'}" ] && is_keymon_pid_alive "${'$'}old_kp"; then
+            kill "${'$'}old_kp" 2>/dev/null || true
+            sleep 1
+            if is_keymon_pid_alive "${'$'}old_kp"; then
+                kill -9 "${'$'}old_kp" 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -f "${'$'}KEYMON_PID_FILE" "${'$'}KEYMON_CHILDREN_FILE" 2>/dev/null || true
+}
+
 stop_existing_watchdog() {
+    stop_existing_keymon
     if [ -r "${'$'}PID_FILE" ]; then
         old_pid=$(cat "${'$'}PID_FILE" 2>/dev/null | tr -dc '0-9')
         if [ -n "${'$'}old_pid" ] && [ "${'$'}old_pid" != "${'$'}$" ] && is_watchdog_pid_alive "${'$'}old_pid"; then
@@ -521,6 +589,17 @@ write_status() {
     [ -n "${'$'}reported_pid" ] || reported_pid="${'$'}$"
     now_ts=$(date '+%s' 2>/dev/null || echo "0")
     self_cg=$(read_self_cgroup)
+    km_alive=0
+    if [ -r "${'$'}KEYMON_PID_FILE" ]; then
+        kp=$(cat "${'$'}KEYMON_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if is_keymon_pid_alive "${'$'}kp"; then
+            km_alive=1
+        fi
+    fi
+    km_devs=""
+    [ -r "${'$'}KEYMON_DEVS_FILE" ] && km_devs=$(cat "${'$'}KEYMON_DEVS_FILE" 2>/dev/null | tr -d '\r\n')
+    km_cnt=$(cat "${'$'}KEYMON_COUNT_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -n "${'$'}km_cnt" ] || km_cnt=0
     ensure_data_dir
     if [ ! -f "${'$'}STATUS_FILE" ]; then
         touch "${'$'}STATUS_FILE" 2>/dev/null || true
@@ -542,6 +621,9 @@ heal_rec_count=${'$'}HEAL_REC_COUNT
 heal_revive_count=${'$'}HEAL_REVIVE_COUNT
 whitelist_ok=${'$'}WHITELIST_OK
 wd_cgroup=${'$'}self_cg
+keymon_alive=${'$'}km_alive
+keymon_devs=${'$'}km_devs
+keymon_trigger_count=${'$'}km_cnt
 last_event=${'$'}LAST_EVENT
 EOF
 }
@@ -839,10 +921,292 @@ check_and_heal_a11y() {
 is_screen_on() {
     pw=$(dumpsys power 2>/dev/null | grep -E "mWakefulness=|Display Power: state=" | head -n 2)
     case "${'$'}pw" in
+        *"Asleep"*|*"Dozing"*|*"state=OFF"*|*"state=DOZE"*) return 1 ;;
         *"Awake"*|*"state=ON"*) return 0 ;;
-        *"Asleep"*|*"Dozing"*|*"state=OFF"*) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+parse_volume_key_devices() {
+    # Reads `getevent -p` output on stdin; prints matching /dev/input/event* paths (up to 4).
+    # Excludes touchscreens (ABS_MT_POSITION_X/Y 0035/0036) & noisy virtual/sensor devices.
+    strict="${'$'}1"
+    cur_dev=""
+    cur_name=""
+    cur_sec=""
+    has_vol=0
+    has_mt=0
+    count=0
+
+    while IFS= read -r line; do
+        case "${'$'}line" in
+            "add device "*)
+                if [ -n "${'$'}cur_dev" ] && [ "${'$'}has_vol" = "1" ] && [ "${'$'}has_mt" = "0" ]; then
+                    skip=0
+                    if [ "${'$'}strict" != "0" ]; then
+                        case "${'$'}cur_name" in
+                            *touch*|*TOUCH*|*Touch*|*finger*|*Finger*|*sensor*|*Sensor*|*uinput*|*virtual*) skip=1 ;;
+                        esac
+                    fi
+                    if [ "${'$'}skip" = "0" ] && [ "${'$'}count" -lt 4 ]; then
+                        echo "${'$'}cur_dev"
+                        count=$((count + 1))
+                    fi
+                fi
+                cur_dev="${'$'}{line#*: }"
+                cur_dev="${'$'}{cur_dev%% *}"
+                cur_name=""
+                cur_sec=""
+                has_vol=0
+                has_mt=0
+                ;;
+            *"name:"*)
+                cur_name="${'$'}line"
+                ;;
+            *"KEY (0001):"*)
+                cur_sec="KEY"
+                case " ${'$'}line " in
+                    *" 0072 "*|*" 0072* "*|*" 0073 "*|*" 0073* "*) has_vol=1 ;;
+                esac
+                ;;
+            *"ABS (0003):"*)
+                cur_sec="ABS"
+                case " ${'$'}line " in
+                    *" 0035 "*|*" 0036 "*) has_mt=1 ;;
+                esac
+                ;;
+            *"events:"*|*"input props:"*|*"REL ("*|*"MSC ("*|*"SW ("*|*"LED ("*|*"SND ("*|*"REP ("*|*"FF ("*)
+                cur_sec=""
+                ;;
+            *)
+                if [ "${'$'}cur_sec" = "KEY" ]; then
+                    case " ${'$'}line " in
+                        *" 0072 "*|*" 0072* "*|*" 0073 "*|*" 0073* "*) has_vol=1 ;;
+                    esac
+                elif [ "${'$'}cur_sec" = "ABS" ]; then
+                    case " ${'$'}line " in
+                        *" 0035 "*|*" 0036 "*) has_mt=1 ;;
+                    esac
+                fi
+                ;;
+        esac
+    done
+
+    if [ -n "${'$'}cur_dev" ] && [ "${'$'}has_vol" = "1" ] && [ "${'$'}has_mt" = "0" ]; then
+        skip=0
+        if [ "${'$'}strict" != "0" ]; then
+            case "${'$'}cur_name" in
+                *touch*|*TOUCH*|*Touch*|*finger*|*Finger*|*sensor*|*Sensor*|*uinput*|*virtual*) skip=1 ;;
+            esac
+        fi
+        if [ "${'$'}skip" = "0" ] && [ "${'$'}count" -lt 4 ]; then
+            echo "${'$'}cur_dev"
+        fi
+    fi
+}
+
+discover_volume_key_devices() {
+    dump=$(getevent -p 2>/dev/null)
+    [ -n "${'$'}dump" ] || return 0
+    devs=$(printf '%s\n' "${'$'}dump" | parse_volume_key_devices 1)
+    if [ -z "${'$'}devs" ]; then
+        devs=$(printf '%s\n' "${'$'}dump" | parse_volume_key_devices 0)
+    fi
+    printf '%s\n' "${'$'}devs"
+}
+
+trigger_volume_combo() {
+    if [ -f "${'$'}ENABLED_FILE" ]; then
+        en=$(cat "${'$'}ENABLED_FILE" 2>/dev/null | tr -dc '01')
+        [ "${'$'}en" = "0" ] && return 0
+    fi
+
+    now_epoch=$(date '+%s' 2>/dev/null || echo "0")
+    main_pid=$(get_proc_pid "${'$'}PKG")
+
+    if is_screen_on && is_a11y_truly_bound "${'$'}main_pid"; then
+        # Screen is ON and AccessibilityService is bound: let it handle & consume the key first.
+        # If it did not handle within 0.35s (e.g. lockscreen / OEM shield), fall back to Root trigger.
+        sleep 0.35 2>/dev/null || sleep 1
+        after_ts=$(cat "${'$'}LAST_TOGGLE_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "${'$'}after_ts" ] && [ "${'$'}now_epoch" -gt 0 ]; then
+            gap=$((after_ts - now_epoch))
+            if [ "${'$'}gap" -ge -2 ] && [ "${'$'}gap" -le 2 ]; then
+                return 0
+            fi
+        fi
+        reason="亮屏兜底"
+    else
+        reason="息屏直达"
+    fi
+
+    # Immediately unfreeze app cgroup so ColorOS Hans cannot delay or drop the service start!
+    main_pid=$(get_proc_pid "${'$'}PKG")
+    protect_pid "${'$'}main_pid"
+
+    cnt=$(cat "${'$'}KEYMON_COUNT_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -n "${'$'}cnt" ] || cnt=0
+    if [ ! -f "${'$'}KEYMON_COUNT_FILE" ]; then
+        touch "${'$'}KEYMON_COUNT_FILE" 2>/dev/null || true
+        chmod 644 "${'$'}KEYMON_COUNT_FILE" 2>/dev/null || true
+    fi
+    echo "$((cnt + 1))" > "${'$'}KEYMON_COUNT_FILE" 2>/dev/null || true
+
+    am start-foreground-service \
+        -n "${'$'}REC_SVC" \
+        -a "com.halna.voicediary.action.TOGGLE" \
+        --ez extra_vibrate true \
+        --es extra_trigger_source "root_keymon" >/dev/null 2>&1 || true
+
+    log_event "[KEYMON] 音量组合键触发录音切换 (${'$'}reason)"
+}
+
+consume_keymon_stream() {
+    up_held=0
+    down_held=0
+    up_sec=0
+    up_ms=0
+    down_sec=0
+    down_ms=0
+    last_trig_sec=0
+    last_trig_ms=0
+
+    while IFS= read -r line; do
+        # Fast path: ignore everything except EV_KEY(0001) VOL_UP(0073)/VOL_DOWN(0072) DOWN(1)/UP(0)
+        case "${'$'}line" in
+            *" 0001 0073 00000001") key="up"; act="down" ;;
+            *" 0001 0073 00000000") key="up"; act="up" ;;
+            *" 0001 0072 00000001") key="down"; act="down" ;;
+            *" 0001 0072 00000000") key="down"; act="up" ;;
+            *) continue ;;
+        esac
+
+        if [ "${'$'}act" = "up" ]; then
+            if [ "${'$'}key" = "up" ]; then up_held=0; else down_held=0; fi
+            continue
+        fi
+
+        # Parse kernel timestamp "[   12345.678901]" purely in shell (zero forks, 32-bit overflow safe)
+        ts_part="${'$'}{line%%]*}"
+        ts_part="${'$'}{ts_part#\[}"
+        ts_part="${'$'}{ts_part##* }"
+        sec="${'$'}{ts_part%%.*}"
+        usec="${'$'}{ts_part#*.}"
+        ms="${'$'}{usec%???}"
+        ms="${'$'}{ms#0}"
+        ms="${'$'}{ms#0}"
+        [ -n "${'$'}ms" ] || ms=0
+        [ -n "${'$'}sec" ] || sec=0
+
+        if [ "${'$'}key" = "up" ]; then
+            up_held=1
+            up_sec="${'$'}sec"
+            up_ms="${'$'}ms"
+            other_held="${'$'}down_held"
+            other_sec="${'$'}down_sec"
+            other_ms="${'$'}down_ms"
+        else
+            down_held=1
+            down_sec="${'$'}sec"
+            down_ms="${'$'}ms"
+            other_held="${'$'}up_held"
+            other_sec="${'$'}up_sec"
+            other_ms="${'$'}up_ms"
+        fi
+
+        [ "${'$'}other_held" = "1" ] || continue
+
+        # Both keys must be pressed within 600ms (computed without sec*1000 32-bit overflow)
+        dsec=$((sec - other_sec))
+        if [ "${'$'}dsec" -lt -1 ] || [ "${'$'}dsec" -gt 1 ]; then
+            continue
+        fi
+        diff_ms=$((dsec * 1000 + ms - other_ms))
+        [ "${'$'}diff_ms" -lt 0 ] && diff_ms=$((-diff_ms))
+        [ "${'$'}diff_ms" -le 600 ] || continue
+
+        # Cooldown 1000ms since last combo trigger
+        if [ "${'$'}last_trig_sec" -gt 0 ]; then
+            tsec=$((sec - last_trig_sec))
+            if [ "${'$'}tsec" -ge -1 ] && [ "${'$'}tsec" -le 1 ]; then
+                tdiff=$((tsec * 1000 + ms - last_trig_ms))
+                [ "${'$'}tdiff" -lt 0 ] && tdiff=$((-tdiff))
+                [ "${'$'}tdiff" -ge 1000 ] || continue
+            fi
+        fi
+
+        last_trig_sec="${'$'}sec"
+        last_trig_ms="${'$'}ms"
+        up_held=0
+        down_held=0
+
+        trigger_volume_combo &
+    done
+}
+
+run_keymon_loop() {
+    escape_app_cgroup
+    stop_existing_keymon
+    echo "${'$'}${'$'}" > "${'$'}KEYMON_PID_FILE" 2>/dev/null || true
+    chmod 644 "${'$'}KEYMON_PID_FILE" 2>/dev/null || true
+
+    devs=$(discover_volume_key_devices)
+    if [ -z "${'$'}devs" ]; then
+        log_event "[KEYMON] 未发现物理音量键设备，跳过息屏监听"
+        rm -f "${'$'}KEYMON_PID_FILE" 2>/dev/null || true
+        exit 0
+    fi
+
+    dev_names=""
+    for d in ${'$'}devs; do
+        b="${'$'}{d##*/}"
+        if [ -z "${'$'}dev_names" ]; then dev_names="${'$'}b"; else dev_names="${'$'}dev_names,${'$'}b"; fi
+    done
+    if [ ! -f "${'$'}KEYMON_DEVS_FILE" ]; then
+        touch "${'$'}KEYMON_DEVS_FILE" 2>/dev/null || true
+        chmod 644 "${'$'}KEYMON_DEVS_FILE" 2>/dev/null || true
+    fi
+    echo "${'$'}dev_names" > "${'$'}KEYMON_DEVS_FILE" 2>/dev/null || true
+    log_event "[KEYMON] 息屏音量键监听已启动 (${'$'}dev_names)"
+
+    fifo="/data/local/tmp/shengji_keymon_${'$'}${'$'}.fifo"
+    rm -f "${'$'}fifo" 2>/dev/null || true
+    if mkfifo "${'$'}fifo" 2>/dev/null || mknod "${'$'}fifo" p 2>/dev/null; then
+        exec 3<>"${'$'}fifo"
+        child_pids=""
+        for d in ${'$'}devs; do
+            getevent -t "${'$'}d" >&3 2>/dev/null &
+            child_pids="${'$'}child_pids ${'$'}!"
+        done
+        echo "${'$'}child_pids" > "${'$'}KEYMON_CHILDREN_FILE" 2>/dev/null || true
+        trap 'for cp in ${'$'}child_pids; do kill "${'$'}cp" 2>/dev/null || true; done; rm -f "${'$'}fifo" "${'$'}KEYMON_PID_FILE" "${'$'}KEYMON_CHILDREN_FILE" 2>/dev/null || true; exit 0' TERM INT EXIT
+        consume_keymon_stream <&3
+    else
+        trap 'rm -f "${'$'}KEYMON_PID_FILE" "${'$'}KEYMON_CHILDREN_FILE" 2>/dev/null || true; exit 0' TERM INT EXIT
+        (
+            for d in ${'$'}devs; do
+                getevent -t "${'$'}d" 2>/dev/null &
+            done
+            wait
+        ) | consume_keymon_stream
+    fi
+}
+
+ensure_keymon_running() {
+    if [ -r "${'$'}KEYMON_PID_FILE" ]; then
+        kp=$(cat "${'$'}KEYMON_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if is_keymon_pid_alive "${'$'}kp"; then
+            return 0
+        fi
+    fi
+    now_ts=$(date '+%s' 2>/dev/null || echo "0")
+    if [ $((now_ts - LAST_KEYMON_START_TS)) -lt 15 ]; then
+        return 0
+    fi
+    LAST_KEYMON_START_TS="${'$'}now_ts"
+    if [ -r "${'$'}SELF_SCRIPT" ]; then
+        setsid /system/bin/sh "${'$'}SELF_SCRIPT" --keymon --data-dir "${'$'}DATA_DIR" </dev/null >/dev/null 2>&1 &
+    fi
 }
 
 run_cycle() {
@@ -855,6 +1219,10 @@ run_cycle() {
     fi
     if [ "${'$'}LOOP_COUNT" -eq 0 ] || [ $((LOOP_COUNT % 30)) -eq 0 ] || [ "${'$'}force_heal" = "1" ]; then
         apply_system_whitelists
+    fi
+
+    if [ "${'$'}reported_running" = "1" ]; then
+        ensure_keymon_running
     fi
 
     main_pid=$(get_proc_pid "${'$'}PKG")
@@ -881,6 +1249,11 @@ run_cycle() {
     write_status "${'$'}reported_running" "${'$'}main_pid" "${'$'}main_oom" "${'$'}a11y_ok" "${'$'}rec_guard" "${'$'}reported_pid"
     LOOP_COUNT=$((LOOP_COUNT + 1))
 }
+
+if [ "${'$'}KEYMON_ONLY" = "1" ]; then
+    run_keymon_loop
+    exit 0
+fi
 
 if [ "${'$'}STOP_ONLY" = "1" ]; then
     stop_existing_watchdog
@@ -930,14 +1303,16 @@ fi
 echo "${'$'}$" > "${'$'}PID_FILE" 2>/dev/null || true
 chmod 644 "${'$'}PID_FILE" 2>/dev/null || true
 
-trap 'write_status 0 "" "" 0 0 ""; rm -f "${'$'}PID_FILE" 2>/dev/null || true; exit 0' TERM INT
+trap 'stop_existing_keymon; write_status 0 "" "" 0 0 ""; rm -f "${'$'}PID_FILE" 2>/dev/null || true; exit 0' TERM INT
 
 log_event "[START] Root 保活守护 v${'$'}SCRIPT_VERSION 已启动 (mode=${'$'}MODE, pid=${'$'}$, cg=$(read_self_cgroup))"
+ensure_keymon_running
 
 while true; do
     if [ -f "${'$'}ENABLED_FILE" ]; then
         en=$(cat "${'$'}ENABLED_FILE" 2>/dev/null | tr -dc '01')
         if [ "${'$'}en" = "0" ]; then
+            stop_existing_keymon
             if [ "${'$'}MODE" = "module" ]; then
                 write_status 0 "" "" 0 0 ""
                 sleep 60
