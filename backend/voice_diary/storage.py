@@ -909,6 +909,7 @@ class Store:
             "recent_feedback": feedback,
             "usage_today": self.latest_usage_snapshot(today),
             "life_today": self.life_overview(today, include_weather=True),
+            "health_history_30d": self.list_health_history(days=30, include_samples=False),
             "open_clarifications": self.list_open_clarifications(limit=20),
             "stats": {
                 "todo_count": len(todos),
@@ -1370,6 +1371,24 @@ class Store:
 
         sleep_raw = payload.get("sleep")
         if isinstance(sleep_raw, dict) and sleep_raw.get("total_minutes") is not None:
+            existing_sleep = existing.get("sleep") if isinstance(existing.get("sleep"), dict) else {}
+            sessions_raw = sleep_raw.get("sessions")
+            if isinstance(sessions_raw, list):
+                sessions = [
+                    {
+                        "bedtime": str(s.get("bedtime") or "")[:32],
+                        "wake_time": str(s.get("wake_time") or "")[:32],
+                        "total_minutes": max(0, int(round(float(s.get("total_minutes") or 0)))),
+                        "deep_minutes": max(0, int(round(float(s["deep_minutes"])))) if s.get("deep_minutes") is not None else None,
+                        "light_minutes": max(0, int(round(float(s["light_minutes"])))) if s.get("light_minutes") is not None else None,
+                        "rem_minutes": max(0, int(round(float(s["rem_minutes"])))) if s.get("rem_minutes") is not None else None,
+                        "awake_minutes": max(0, int(round(float(s["awake_minutes"])))) if s.get("awake_minutes") is not None else None,
+                    }
+                    for s in sessions_raw[:12]
+                    if isinstance(s, dict) and s.get("total_minutes") is not None
+                ]
+            else:
+                sessions = existing_sleep.get("sessions") or []
             sleep = {
                 "total_minutes": max(0, int(round(float(sleep_raw["total_minutes"])))),
                 "deep_minutes": max(0, int(round(float(sleep_raw["deep_minutes"])))) if sleep_raw.get("deep_minutes") is not None else None,
@@ -1378,12 +1397,29 @@ class Store:
                 "awake_minutes": max(0, int(round(float(sleep_raw["awake_minutes"])))) if sleep_raw.get("awake_minutes") is not None else None,
                 "bedtime": str(sleep_raw.get("bedtime") or "")[:32],
                 "wake_time": str(sleep_raw.get("wake_time") or "")[:32],
+                "sessions": sessions,
             }
         else:
             sleep = existing.get("sleep")
 
         hr_raw = payload.get("heart_rate")
         if isinstance(hr_raw, dict) and any(hr_raw.get(k) is not None for k in ("latest_bpm", "avg_bpm", "min_bpm", "max_bpm", "resting_bpm")):
+            existing_hr = existing.get("heart_rate") if isinstance(existing.get("heart_rate"), dict) else {}
+            samples_raw = hr_raw.get("samples")
+            if isinstance(samples_raw, list):
+                samples = [
+                    {
+                        "time": str(pt.get("time") or "")[:32],
+                        "bpm": int(round(float(pt["bpm"]))),
+                    }
+                    for pt in samples_raw[:180]
+                    if isinstance(pt, dict)
+                    and pt.get("time")
+                    and pt.get("bpm") is not None
+                    and 30 <= float(pt["bpm"]) <= 240
+                ]
+            else:
+                samples = existing_hr.get("samples") or []
             heart_rate = {
                 "latest_bpm": int(round(float(hr_raw["latest_bpm"]))) if hr_raw.get("latest_bpm") is not None else None,
                 "avg_bpm": int(round(float(hr_raw["avg_bpm"]))) if hr_raw.get("avg_bpm") is not None else None,
@@ -1391,6 +1427,7 @@ class Store:
                 "max_bpm": int(round(float(hr_raw["max_bpm"]))) if hr_raw.get("max_bpm") is not None else None,
                 "resting_bpm": int(round(float(hr_raw["resting_bpm"]))) if hr_raw.get("resting_bpm") is not None else None,
                 "measured_at": str(hr_raw.get("measured_at") or "")[:32],
+                "samples": samples,
             }
         else:
             heart_rate = existing.get("heart_rate")
@@ -1429,6 +1466,23 @@ class Store:
         priv = json.loads(self.encryption.open_storage("health_snapshot", row["local_date"], row["private_data"]))
         return {**priv, "updated_at": row["updated_at"]}
 
+    def list_health_history(self, days: int = 14, *, include_samples: bool = False) -> list[dict]:
+        limit = max(1, min(90, int(days)))
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT local_date, private_data, updated_at FROM health_snapshots ORDER BY local_date DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        items: list[dict] = []
+        for row in rows:
+            priv = json.loads(self.encryption.open_storage("health_snapshot", row["local_date"], row["private_data"]))
+            item = {**priv, "date": priv.get("date") or row["local_date"], "updated_at": row["updated_at"]}
+            if not include_samples and isinstance(item.get("heart_rate"), dict):
+                hr = {k: v for k, v in item["heart_rate"].items() if k != "samples"}
+                item["heart_rate"] = hr
+            items.append(item)
+        return items
+
     def life_overview(self, local_date: str | None = None, *, include_weather: bool = True, weather_transport=None) -> dict:
         from .life import compute_stays, fetch_weather, match_saved_place, summarize_place_totals
 
@@ -1463,4 +1517,5 @@ class Store:
             "stays": stays,
             "place_totals": place_totals,
             "health": health,
+            "health_history": self.list_health_history(days=14, include_samples=False),
         }

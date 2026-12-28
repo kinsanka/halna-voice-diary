@@ -695,3 +695,87 @@ def test_footprint_only_updates_stays_without_health_or_usage(settings, monkeypa
         assert len(overview["stays"]) == 1 and overview["place_totals"]
         assert store.get_health_snapshot(today) == original
         assert store.latest_usage_snapshot(today) is None
+
+
+def test_health_history_samples_sessions_and_agent_markdown(settings, monkeypatch):
+    from datetime import datetime, timedelta
+    from voice_diary.config import SHANGHAI
+    from voice_diary import life
+
+    monkeypatch.setattr(life, "fetch_weather", lambda *args, **kwargs: None)
+    enc = Encryption(settings.key)
+    headers = {
+        "Authorization": f"Bearer {settings.token}",
+        "X-VD-Accept-Enc": ALGORITHM,
+        "X-VD-Body-Enc": ALGORITHM,
+        "Content-Type": "application/octet-stream",
+    }
+    today_d = datetime.now(SHANGHAI).date()
+    today = today_d.isoformat()
+    yesterday = (today_d - timedelta(days=1)).isoformat()
+
+    with TestClient(create_app(settings)) as client:
+        store = Store(settings.data_dir, enc)
+        store.save_health_snapshot({
+            "date": yesterday,
+            "steps": 2500,
+            "heart_rate": {"latest_bpm": 80, "avg_bpm": 74, "min_bpm": 58, "max_bpm": 115, "resting_bpm": 62, "measured_at": f"{yesterday}T21:10:00+08:00"},
+            "sleep": {"total_minutes": 420, "deep_minutes": 110, "light_minutes": 230, "rem_minutes": 80, "bedtime": f"{yesterday}T01:00:00+08:00", "wake_time": f"{yesterday}T08:00:00+08:00"},
+        })
+
+        payload = {
+            "health": {
+                "date": today,
+                "steps": 1800,
+                "from_health_connect": True,
+                "heart_rate": {
+                    "latest_bpm": 88,
+                    "avg_bpm": 79,
+                    "min_bpm": 67,
+                    "max_bpm": 127,
+                    "resting_bpm": 70,
+                    "measured_at": f"{today}T20:27:00+08:00",
+                    "samples": [
+                        {"time": f"{today}T09:00:00+08:00", "bpm": 71},
+                        {"time": f"{today}T14:30:00+08:00", "bpm": 127},
+                        {"time": f"{today}T20:27:00+08:00", "bpm": 88},
+                    ],
+                },
+                "sleep": {
+                    "total_minutes": 486,
+                    "deep_minutes": 133,
+                    "light_minutes": 278,
+                    "rem_minutes": 75,
+                    "bedtime": f"{today}T03:26:00+08:00",
+                    "wake_time": f"{today}T17:17:00+08:00",
+                    "sessions": [
+                        {"bedtime": f"{today}T03:26:00+08:00", "wake_time": f"{today}T05:03:00+08:00", "total_minutes": 97, "deep_minutes": 25, "light_minutes": 52, "rem_minutes": 20},
+                        {"bedtime": f"{today}T10:30:00+08:00", "wake_time": f"{today}T17:17:00+08:00", "total_minutes": 389, "deep_minutes": 108, "light_minutes": 226, "rem_minutes": 55},
+                    ],
+                },
+            }
+        }
+        resp = client.post("/api/v1/life/telemetry", headers=headers, content=enc.seal(enc.wire, json.dumps(payload).encode()))
+        assert resp.status_code == 200
+        overview = json.loads(enc.open(enc.wire, resp.content))
+        assert len(overview["health_history"]) == 2
+        assert overview["health_history"][0]["date"] == today
+        assert len(overview["health"]["heart_rate"]["samples"]) == 3
+        assert len(overview["health"]["sleep"]["sessions"]) == 2
+
+        h_resp = client.get("/api/v1/life/health/history?days=30", headers={"Authorization": f"Bearer {settings.token}", "X-VD-Accept-Enc": ALGORITHM})
+        assert h_resp.status_code == 200
+        h_doc = json.loads(enc.open(enc.wire, h_resp.content))
+        assert len(h_doc["items"]) == 2
+
+        board = (settings.vault / "Halna" / "生活记录" / "待办与状态.md").read_text(encoding="utf-8")
+        assert "## 近期心率与睡眠表（最近 14 天）" in board
+        assert f"| {today} |" in board
+        assert f"| {yesterday} |" in board
+        assert "睡眠分段：" in board
+
+        hist_md = (settings.vault / "Halna" / "生活记录" / "健康与睡眠历史.md").read_text(encoding="utf-8")
+        assert "## 每日心率与睡眠总表（最近 30 天）" in hist_md
+        assert "## 今日心率时间明细" in hist_md
+        assert "| 14:30 | 127 |" in hist_md
+        assert "## 睡眠分段明细" in hist_md

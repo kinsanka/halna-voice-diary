@@ -233,13 +233,29 @@ data class LifeWorkout(
     val startedAt: String = ""
 )
 
+data class HeartRateSample(
+    val time: String,
+    val bpm: Int
+)
+
 data class LifeHeartRate(
     val latestBpm: Int? = null,
     val avgBpm: Int? = null,
     val minBpm: Int? = null,
     val maxBpm: Int? = null,
     val restingBpm: Int? = null,
-    val measuredAt: String = ""
+    val measuredAt: String = "",
+    val samples: List<HeartRateSample> = emptyList()
+)
+
+data class SleepSessionItem(
+    val bedtime: String = "",
+    val wakeTime: String = "",
+    val totalMinutes: Int = 0,
+    val deepMinutes: Int? = null,
+    val lightMinutes: Int? = null,
+    val remMinutes: Int? = null,
+    val awakeMinutes: Int? = null
 )
 
 data class LifeSleep(
@@ -249,7 +265,8 @@ data class LifeSleep(
     val remMinutes: Int? = null,
     val awakeMinutes: Int? = null,
     val bedtime: String = "",
-    val wakeTime: String = ""
+    val wakeTime: String = "",
+    val sessions: List<SleepSessionItem> = emptyList()
 )
 
 data class LifeHealth(
@@ -272,7 +289,8 @@ data class LifeOverview(
     val savedPlaces: List<SavedPlace> = emptyList(),
     val stays: List<PlaceStay> = emptyList(),
     val placeTotals: List<PlaceTotal> = emptyList(),
-    val health: LifeHealth? = null
+    val health: LifeHealth? = null,
+    val healthHistory: List<LifeHealth> = emptyList()
 )
 
 data class FootprintRefresh(val busy: Boolean = false, val message: String = "")

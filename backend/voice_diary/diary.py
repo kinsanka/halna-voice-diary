@@ -338,6 +338,25 @@ class Diary:
                     if stages:
                         sl_parts.append(" / ".join(stages))
                     lines.append("- 昨晚睡眠：" + " ｜ ".join(sl_parts))
+                    sessions = sl.get("sessions") or []
+                    if isinstance(sessions, list) and len(sessions) >= 2:
+                        seg_parts = []
+                        for seg in sessions[:6]:
+                            if not isinstance(seg, dict):
+                                continue
+                            stm = int(seg.get("total_minutes") or 0)
+                            b = str(seg.get("bedtime") or "")
+                            w = str(seg.get("wake_time") or "")
+                            span = f"{b[11:16]}~{w[11:16]}" if len(b) >= 16 and len(w) >= 16 else "-"
+                            seg_parts.append(f"{span}({stm // 60}h{stm % 60:02d}m)")
+                        if seg_parts:
+                            lines.append("- 睡眠分段：" + " ； ".join(seg_parts))
+                lines.append("")
+
+            history_14 = life.get("health_history") or overview.get("health_history_30d") or []
+            if isinstance(history_14, list) and history_14:
+                lines.extend(self._format_health_history_table(history_14[:14], title="## 近期心率与睡眠表（最近 14 天）"))
+                lines.append("- 完整 30 天历史与今日心率明细见：`Halna/生活记录/健康与睡眠历史.md`")
                 lines.append("")
 
         open_clrs = overview.get("open_clarifications") or []
@@ -358,7 +377,123 @@ class Diary:
             fcntl.flock(lock, fcntl.LOCK_EX)
             board_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_write(board_path, "\n".join(lines).encode("utf-8"), 0o600)
+            history_30 = overview.get("health_history_30d") or (life.get("health_history") if isinstance(life, dict) else None) or []
+            today_health = life.get("health") if isinstance(life, dict) else None
+            if isinstance(history_30, list) and (history_30 or isinstance(today_health, dict)):
+                history_path = self.vault / "Halna" / "生活记录" / "健康与睡眠历史.md"
+                synced_at = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M")
+                history_md = self._render_health_history_doc(history_30, today_health, synced_at)
+                atomic_write(history_path, history_md.encode("utf-8"), 0o600)
         return str(board_path)
+
+    @staticmethod
+    def _fmt_duration(minutes: int | None) -> str:
+        if minutes is None:
+            return "-"
+        m = max(0, int(minutes))
+        return f"{m // 60}h{m % 60:02d}m"
+
+    def _format_health_history_table(self, history: list[dict], *, title: str) -> list[str]:
+        out = [
+            title,
+            "",
+            "| 日期 | 心率最新 | 心率范围 | 均值/静息 | 睡眠总计 | 入睡~醒来 | 深/浅/REM | 步数 |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            dt = str(row.get("date") or "")[:10] or "-"
+            hr = row.get("heart_rate") if isinstance(row.get("heart_rate"), dict) else {}
+            sl = row.get("sleep") if isinstance(row.get("sleep"), dict) else {}
+            if hr.get("latest_bpm") is not None:
+                m_at = str(hr.get("measured_at") or "")
+                hm = f" ({m_at[11:16]})" if len(m_at) >= 16 else ""
+                hr_latest = f"{hr['latest_bpm']}{hm}"
+            else:
+                hr_latest = "-"
+            hr_range = (
+                f"{hr['min_bpm']}~{hr['max_bpm']}"
+                if hr.get("min_bpm") is not None and hr.get("max_bpm") is not None
+                else "-"
+            )
+            avg_s = str(hr["avg_bpm"]) if hr.get("avg_bpm") is not None else "-"
+            rest_s = str(hr["resting_bpm"]) if hr.get("resting_bpm") is not None else "-"
+            hr_avg_rest = "-" if avg_s == "-" and rest_s == "-" else f"{avg_s}/{rest_s}"
+
+            sl_total = self._fmt_duration(sl.get("total_minutes")) if sl.get("total_minutes") is not None else "-"
+            b = str(sl.get("bedtime") or "")
+            w = str(sl.get("wake_time") or "")
+            sl_span = f"{b[11:16]}~{w[11:16]}" if len(b) >= 16 and len(w) >= 16 else "-"
+            if any(sl.get(k) is not None for k in ("deep_minutes", "light_minutes", "rem_minutes")):
+                d_m = sl.get("deep_minutes")
+                l_m = sl.get("light_minutes")
+                r_m = sl.get("rem_minutes")
+                sl_stages = f"{d_m if d_m is not None else '-'}/{l_m if l_m is not None else '-'}/{r_m if r_m is not None else '-'}m"
+            else:
+                sl_stages = "-"
+            steps_s = str(row["steps"]) if row.get("steps") is not None else "-"
+            out.append(f"| {dt} | {hr_latest} | {hr_range} | {hr_avg_rest} | {sl_total} | {sl_span} | {sl_stages} | {steps_s} |")
+        return out
+
+    def _render_health_history_doc(self, history: list[dict], today_health: dict | None, now_str: str) -> str:
+        lines = [
+            "# 健康与睡眠历史（声记自动同步）",
+            "",
+            f"> 最后同步：{now_str} ｜ 按日期倒序记录，供手机与 Agent 共同查阅",
+            "",
+        ]
+        lines.extend(self._format_health_history_table(history[:30], title="## 每日心率与睡眠总表（最近 30 天）"))
+        lines.append("")
+
+        # Today's intra-day heart rate timeline if samples exist
+        hr = today_health.get("heart_rate") if isinstance(today_health, dict) and isinstance(today_health.get("heart_rate"), dict) else {}
+        samples = hr.get("samples") if isinstance(hr.get("samples"), list) else []
+        if samples:
+            today_label = str((today_health or {}).get("date") or "")[:10]
+            lines.append(f"## 今日心率时间明细（{today_label}）")
+            lines.append("")
+            lines.append("| 时间 | 心率 (bpm) |")
+            lines.append("|---|---:|")
+            for pt in samples[-60:]:
+                if not isinstance(pt, dict):
+                    continue
+                t = str(pt.get("time") or "")
+                t_disp = t[11:16] if len(t) >= 16 else t
+                bpm = pt.get("bpm")
+                if t_disp and bpm is not None:
+                    lines.append(f"| {t_disp} | {bpm} |")
+            lines.append("")
+
+        # Sleep segment details across days when available
+        seg_rows = []
+        for row in history[:14]:
+            if not isinstance(row, dict):
+                continue
+            sl = row.get("sleep") if isinstance(row.get("sleep"), dict) else {}
+            sessions = sl.get("sessions") if isinstance(sl.get("sessions"), list) else []
+            for seg in sessions:
+                if not isinstance(seg, dict):
+                    continue
+                dt = str(row.get("date") or "")[:10]
+                b = str(seg.get("bedtime") or "")
+                w = str(seg.get("wake_time") or "")
+                span = f"{b[5:16].replace('T', ' ')} ~ {w[5:16].replace('T', ' ')}" if len(b) >= 16 and len(w) >= 16 else "-"
+                tot = self._fmt_duration(seg.get("total_minutes"))
+                st = (
+                    f"{seg.get('deep_minutes') or 0}/{seg.get('light_minutes') or 0}/{seg.get('rem_minutes') or 0}m"
+                    if any(seg.get(k) is not None for k in ("deep_minutes", "light_minutes", "rem_minutes"))
+                    else "-"
+                )
+                seg_rows.append(f"| {dt} | {span} | {tot} | {st} |")
+        if seg_rows:
+            lines.append("## 睡眠分段明细（最近 14 天）")
+            lines.append("")
+            lines.append("| 统计日期 | 起止时间 | 时长 | 深/浅/REM |")
+            lines.append("|---|---|---|---|")
+            lines.extend(seg_rows)
+            lines.append("")
+        return "\n".join(lines)
 
     def sync_staging(self, recording: dict, note: str | None) -> tuple[list[str], bool]:
         """Store cleaned effective notes + unclear flags + collapsible raw transcript in a dedicated

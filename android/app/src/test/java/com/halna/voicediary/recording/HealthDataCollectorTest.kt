@@ -16,4 +16,21 @@ class HealthDataCollectorTest {
         )
         assertEquals(listOf(valid), HealthDataCollector.validSamples(samples, start, now))
     }
+
+    @Test fun downsampleHeartRateSamplesPreservesPeaksAndBoundsCount() {
+        val base = Instant.parse("2025-01-02T08:00:00+08:00")
+        val raw = (0 until 200).map { i ->
+            val bpm = when (i) {
+                45 -> 142L
+                120 -> 52L
+                else -> 75L
+            }
+            HeartRateRecord.Sample(base.plusSeconds(i * 60L), bpm)
+        }
+        val sampled = HealthDataCollector.downsampleHeartRateSamples(raw, maxPoints = 60)
+        assert(sampled.size <= 60)
+        assert(sampled.any { it.bpm == 142 })
+        assert(sampled.any { it.bpm == 52 })
+        assertEquals(75, sampled.last().bpm)
+    }
 }

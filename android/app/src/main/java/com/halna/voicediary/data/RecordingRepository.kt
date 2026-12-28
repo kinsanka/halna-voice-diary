@@ -648,24 +648,62 @@ class RecordingRepository(context: Context) {
         }
     }
 
-    private fun applyLocalHealthToOverview(health: com.halna.voicediary.recording.LocalHealthSnapshot) {
-        val cur = _lifeOverview.value
-        val localMergedHealth = LifeHealth(
+    private fun toLifeHealth(health: com.halna.voicediary.recording.LocalHealthSnapshot): LifeHealth =
+        LifeHealth(
             date = health.date,
             steps = health.steps,
             distanceKm = health.distanceKm,
             activeCaloriesKcal = health.activeCaloriesKcal,
             activeMinutes = health.activeMinutes,
             workouts = health.workouts.map { LifeWorkout(it.type, it.durationMinutes, it.caloriesKcal, it.startedAt) },
-            heartRate = health.heartRate?.let {
-                LifeHeartRate(it.latestBpm, it.avgBpm, it.minBpm, it.maxBpm, it.restingBpm, it.measuredAt)
+            heartRate = health.heartRate?.let { hr ->
+                LifeHeartRate(
+                    latestBpm = hr.latestBpm,
+                    avgBpm = hr.avgBpm,
+                    minBpm = hr.minBpm,
+                    maxBpm = hr.maxBpm,
+                    restingBpm = hr.restingBpm,
+                    measuredAt = hr.measuredAt,
+                    samples = hr.samples.map { HeartRateSample(it.time, it.bpm) }
+                )
             },
-            sleep = health.sleep?.let {
-                LifeSleep(it.totalMinutes, it.deepMinutes, it.lightMinutes, it.remMinutes, it.awakeMinutes, it.bedtime, it.wakeTime)
+            sleep = health.sleep?.let { sl ->
+                LifeSleep(
+                    totalMinutes = sl.totalMinutes,
+                    deepMinutes = sl.deepMinutes,
+                    lightMinutes = sl.lightMinutes,
+                    remMinutes = sl.remMinutes,
+                    awakeMinutes = sl.awakeMinutes,
+                    bedtime = sl.bedtime,
+                    wakeTime = sl.wakeTime,
+                    sessions = sl.sessions.map { seg ->
+                        SleepSessionItem(
+                            bedtime = seg.bedtime,
+                            wakeTime = seg.wakeTime,
+                            totalMinutes = seg.totalMinutes,
+                            deepMinutes = seg.deepMinutes,
+                            lightMinutes = seg.lightMinutes,
+                            remMinutes = seg.remMinutes,
+                            awakeMinutes = seg.awakeMinutes
+                        )
+                    }
+                )
             },
             source = health.source
         )
-        _lifeOverview.value = cur.copy(health = localMergedHealth)
+
+    private fun mergeHealthHistory(existing: List<LifeHealth>, today: LifeHealth): List<LifeHealth> {
+        val rest = existing.filterNot { it.date == today.date }
+        return (listOf(today) + rest).take(14)
+    }
+
+    private fun applyLocalHealthToOverview(health: com.halna.voicediary.recording.LocalHealthSnapshot) {
+        val cur = _lifeOverview.value
+        val localMergedHealth = toLifeHealth(health)
+        _lifeOverview.value = cur.copy(
+            health = localMergedHealth,
+            healthHistory = mergeHealthHistory(cur.healthHistory, localMergedHealth)
+        )
     }
 
     private val demand = RefreshPolicy()
@@ -770,25 +808,16 @@ class RecordingRepository(context: Context) {
             )
         } else cur.currentLocation
 
-        val localMergedHealth = if (health != null) {
-            LifeHealth(
-                date = health.date,
-                steps = health.steps,
-                distanceKm = health.distanceKm,
-                activeCaloriesKcal = health.activeCaloriesKcal,
-                activeMinutes = health.activeMinutes,
-                workouts = health.workouts.map { LifeWorkout(it.type, it.durationMinutes, it.caloriesKcal, it.startedAt) },
-                heartRate = health.heartRate?.let {
-                    LifeHeartRate(it.latestBpm, it.avgBpm, it.minBpm, it.maxBpm, it.restingBpm, it.measuredAt)
-                },
-                sleep = health.sleep?.let {
-                    LifeSleep(it.totalMinutes, it.deepMinutes, it.lightMinutes, it.remMinutes, it.awakeMinutes, it.bedtime, it.wakeTime)
-                },
-                source = health.source
-            )
-        } else cur.health
+        val localMergedHealth = if (health != null) toLifeHealth(health) else cur.health
+        val localMergedHistory = if (localMergedHealth != null) {
+            mergeHealthHistory(cur.healthHistory, localMergedHealth)
+        } else cur.healthHistory
 
-        _lifeOverview.value = cur.copy(currentLocation = localMergedLoc, health = localMergedHealth)
+        _lifeOverview.value = cur.copy(
+            currentLocation = localMergedLoc,
+            health = localMergedHealth,
+            healthHistory = localMergedHistory
+        )
 
         currentCoroutineContext().ensureActive()
         if (!prefs.isServerConfigured()) return false to false

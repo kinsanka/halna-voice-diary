@@ -8,7 +8,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halna.voicediary.recording.FootprintService
 import com.halna.voicediary.recording.LocationCollector
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -23,6 +26,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.style.TextAlign
+import com.halna.voicediary.data.HeartRateSample
+import com.halna.voicediary.data.SleepSessionItem
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddLocationAlt
 import androidx.compose.material.icons.rounded.Bedtime
@@ -143,6 +158,7 @@ fun LifeStatusTabContent(
         item(key = "health_cards") {
             HealthOverviewSection(
                 health = overview.health,
+                healthHistory = overview.healthHistory,
                 healthConnectAvailable = healthConnectAvailable,
                 hasHealthConnectPermission = hasHealthConnectPermission,
                 hasActivityPermission = hasActivityPermission,
@@ -592,6 +608,7 @@ private fun StaysDwellCard(
 @Composable
 private fun HealthOverviewSection(
     health: LifeHealth?,
+    healthHistory: List<LifeHealth>,
     healthConnectAvailable: Boolean,
     hasHealthConnectPermission: Boolean,
     hasActivityPermission: Boolean,
@@ -812,6 +829,13 @@ private fun HealthOverviewSection(
             }
         }
 
+        if (health != null || healthHistory.isNotEmpty()) {
+            HealthHistoryTableCard(
+                todayHealth = health,
+                history = healthHistory.ifEmpty { listOfNotNull(health) }
+            )
+        }
+
         if (healthConnectAvailable && !hasHealthConnectPermission) {
             FilledTonalButton(
                 onClick = onRequestHealthConnect,
@@ -833,6 +857,303 @@ private fun HealthOverviewSection(
             ) {
                 Text("开启手机硬件计步权限（无手表也能计步）")
             }
+        }
+    }
+}
+
+@Composable
+private fun HealthHistoryTableCard(
+    todayHealth: LifeHealth?,
+    history: List<LifeHealth>
+) {
+    var tab by remember { mutableStateOf(0) } // 0 = 心率表, 1 = 睡眠表
+    var showTodaySamples by remember { mutableStateOf(false) }
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "心率与睡眠历史表",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "近 ${history.size} 天",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = tab == 0,
+                    onClick = { tab = 0 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                ) {
+                    Text("心率表")
+                }
+                SegmentedButton(
+                    selected = tab == 1,
+                    onClick = { tab = 1 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                ) {
+                    Text("睡眠表")
+                }
+            }
+
+            if (tab == 0) {
+                val todaySamples = todayHealth?.heartRate?.samples.orEmpty()
+                if (todaySamples.size >= 2) {
+                    HeartRateTrendChart(samples = todaySamples)
+                }
+                if (todaySamples.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "今日采样 ${todaySamples.size} 个时间点",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(onClick = { showTodaySamples = !showTodaySamples }) {
+                            Text(if (showTodaySamples) "收起明细" else "查看今日明细")
+                        }
+                    }
+                    if (showTodaySamples) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                Text("时间", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                Text("心率", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+                            }
+                            HorizontalDivider()
+                            todaySamples.asReversed().take(24).forEach { pt ->
+                                val t = if (pt.time.length >= 16) pt.time.substring(11, 16) else pt.time
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    Text(t, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                    Text("${pt.bpm} bpm", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Multi-day heart-rate table
+                val hrRows = history.filter { it.heartRate != null }
+                if (hrRows.isEmpty()) {
+                    Text(
+                        text = "暂无历史心率记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text("日期", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1.1f))
+                            Text("最新", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.1f))
+                            Text("范围", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.1f))
+                            Text("均/静", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.0f))
+                        }
+                        HorizontalDivider()
+                        hrRows.forEach { day ->
+                            val hr = day.heartRate!!
+                            val dateShort = if (day.date.length >= 10) day.date.substring(5, 10) else day.date
+                            val latestStr = hr.latestBpm?.let { bpm ->
+                                val hm = if (hr.measuredAt.length >= 16) " ${hr.measuredAt.substring(11, 16)}" else ""
+                                "$bpm$hm"
+                            } ?: "-"
+                            val rangeStr = if (hr.minBpm != null && hr.maxBpm != null) "${hr.minBpm}~${hr.maxBpm}" else "-"
+                            val avgRest = "${hr.avgBpm ?: "-"}/${hr.restingBpm ?: "-"}"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(dateShort, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1.1f))
+                                Text(latestStr, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1.1f))
+                                Text(rangeStr, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1.1f))
+                                Text(avgRest, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1.0f))
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Sleep tab: today's segments (if multiple) + multi-day sleep table
+                val todaySessions: List<SleepSessionItem> = todayHealth?.sleep?.sessions.orEmpty()
+                if (todaySessions.size >= 2) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "今日睡眠分段（${todaySessions.size} 段）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        todaySessions.forEach { seg ->
+                            val b = if (seg.bedtime.length >= 16) seg.bedtime.substring(11, 16) else ""
+                            val w = if (seg.wakeTime.length >= 16) seg.wakeTime.substring(11, 16) else ""
+                            val stages = listOfNotNull(
+                                seg.deepMinutes?.let { "深$it" },
+                                seg.lightMinutes?.let { "浅$it" },
+                                seg.remMinutes?.let { "R$it" }
+                            ).joinToString("/")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "$b ~ $w",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = formatMinutesZh(seg.totalMinutes) + if (stages.isNotBlank()) " ($stages)" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+
+                val slRows = history.filter { (it.sleep?.totalMinutes ?: 0) > 0 }
+                if (slRows.isEmpty()) {
+                    Text(
+                        text = "暂无历史睡眠记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    val maxSleepMin = slRows.maxOf { it.sleep?.totalMinutes ?: 0 }.coerceAtLeast(480)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text("日期", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(0.95f))
+                            Text("时长", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.05f))
+                            Text("起止", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.45f))
+                            Text("深/浅/R", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, modifier = Modifier.weight(1.15f))
+                        }
+                        HorizontalDivider()
+                        slRows.forEach { day ->
+                            val sl = day.sleep!!
+                            val dateShort = if (day.date.length >= 10) day.date.substring(5, 10) else day.date
+                            val durShort = "${sl.totalMinutes / 60}h${(sl.totalMinutes % 60).toString().padStart(2, '0')}m"
+                            val span = if (sl.bedtime.length >= 16 && sl.wakeTime.length >= 16) {
+                                "${sl.bedtime.substring(11, 16)}~${sl.wakeTime.substring(11, 16)}"
+                            } else "-"
+                            val stages = if (sl.deepMinutes != null || sl.lightMinutes != null || sl.remMinutes != null) {
+                                "${sl.deepMinutes ?: "-"}/${sl.lightMinutes ?: "-"}/${sl.remMinutes ?: "-"}"
+                            } else "-"
+                            val ratio = (sl.totalMinutes.toFloat() / maxSleepMin.toFloat()).coerceIn(0.08f, 1f)
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(dateShort, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(0.95f))
+                                    Text(durShort, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary, textAlign = TextAlign.End, modifier = Modifier.weight(1.05f))
+                                    Text(span, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1.45f))
+                                    Text(stages, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1.15f))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(2.dp))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(ratio)
+                                            .height(4.dp)
+                                            .background(MaterialTheme.colorScheme.tertiary, RoundedCornerShape(2.dp))
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeartRateTrendChart(samples: List<HeartRateSample>) {
+    val lineColor = MaterialTheme.colorScheme.error
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val minBpm = samples.minOf { it.bpm }
+    val maxBpm = samples.maxOf { it.bpm }
+    val span = (maxBpm - minBpm).coerceAtLeast(10)
+    val firstTime = samples.first().time.let { if (it.length >= 16) it.substring(11, 16) else it }
+    val lastTime = samples.last().time.let { if (it.length >= 16) it.substring(11, 16) else it }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "今日心率走势",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "最低 $minBpm · 最高 $maxBpm bpm",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(84.dp)
+                .padding(vertical = 4.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+
+            // Subtle horizontal guide lines
+            for (frac in listOf(0f, 0.5f, 1f)) {
+                val y = h * frac
+                drawLine(color = gridColor.copy(alpha = 0.45f), start = Offset(0f, y), end = Offset(w, y), strokeWidth = 1f)
+            }
+
+            val path = Path()
+            val denom = (samples.size - 1).coerceAtLeast(1).toFloat()
+            samples.forEachIndexed { idx, pt ->
+                val x = (idx / denom) * w
+                val normY = ((pt.bpm - minBpm).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+                val y = h - normY * (h - 8f) - 4f
+                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(
+                path = path,
+                color = lineColor,
+                style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            // Highlight latest sample dot
+            val lastNormY = ((samples.last().bpm - minBpm).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+            val lastY = h - lastNormY * (h - 8f) - 4f
+            drawCircle(color = lineColor, radius = 6f, center = Offset(w, lastY))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(firstTime, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(lastTime, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

@@ -510,6 +510,16 @@ class ApiClient(private val prefs: SecurePrefs) {
                         hr.maxBpm?.let { put("max_bpm", it) }
                         hr.restingBpm?.let { put("resting_bpm", it) }
                         if (hr.measuredAt.isNotBlank()) put("measured_at", hr.measuredAt)
+                        if (hr.samples.isNotEmpty()) {
+                            val sArr = org.json.JSONArray()
+                            for (pt in hr.samples) {
+                                sArr.put(JSONObject().apply {
+                                    put("time", pt.time)
+                                    put("bpm", pt.bpm)
+                                })
+                            }
+                            put("samples", sArr)
+                        }
                     })
                 }
                 health.sleep?.let { sl ->
@@ -521,6 +531,21 @@ class ApiClient(private val prefs: SecurePrefs) {
                         sl.awakeMinutes?.let { put("awake_minutes", it) }
                         if (sl.bedtime.isNotBlank()) put("bedtime", sl.bedtime)
                         if (sl.wakeTime.isNotBlank()) put("wake_time", sl.wakeTime)
+                        if (sl.sessions.isNotEmpty()) {
+                            val segArr = org.json.JSONArray()
+                            for (seg in sl.sessions) {
+                                segArr.put(JSONObject().apply {
+                                    put("bedtime", seg.bedtime)
+                                    put("wake_time", seg.wakeTime)
+                                    put("total_minutes", seg.totalMinutes)
+                                    seg.deepMinutes?.let { put("deep_minutes", it) }
+                                    seg.lightMinutes?.let { put("light_minutes", it) }
+                                    seg.remMinutes?.let { put("rem_minutes", it) }
+                                    seg.awakeMinutes?.let { put("awake_minutes", it) }
+                                })
+                            }
+                            put("sessions", segArr)
+                        }
                     })
                 }
             })
@@ -669,8 +694,7 @@ class ApiClient(private val prefs: SecurePrefs) {
                 }
             }
         }
-        val hObj = root.optJSONObject("health")
-        val health = hObj?.let { h ->
+        fun parseHealthObj(h: JSONObject): LifeHealth {
             val wArr = h.optJSONArray("workouts")
             val workouts = buildList {
                 if (wArr != null) {
@@ -689,17 +713,48 @@ class ApiClient(private val prefs: SecurePrefs) {
             }
             val hrObj = h.optJSONObject("heart_rate")
             val hr = hrObj?.let {
+                val sampleArr = it.optJSONArray("samples")
+                val samples = buildList {
+                    if (sampleArr != null) {
+                        for (i in 0 until sampleArr.length()) {
+                            val pt = sampleArr.optJSONObject(i) ?: continue
+                            val t = pt.optString("time", "")
+                            val b = pt.optNullableInt("bpm") ?: continue
+                            if (t.isNotBlank()) add(HeartRateSample(t, b))
+                        }
+                    }
+                }
                 LifeHeartRate(
                     latestBpm = it.optNullableInt("latest_bpm"),
                     avgBpm = it.optNullableInt("avg_bpm"),
                     minBpm = it.optNullableInt("min_bpm"),
                     maxBpm = it.optNullableInt("max_bpm"),
                     restingBpm = it.optNullableInt("resting_bpm"),
-                    measuredAt = it.optString("measured_at", "")
+                    measuredAt = it.optString("measured_at", ""),
+                    samples = samples
                 )
             }
             val slObj = h.optJSONObject("sleep")
             val sl = slObj?.let {
+                val segArr = it.optJSONArray("sessions")
+                val sessions = buildList {
+                    if (segArr != null) {
+                        for (i in 0 until segArr.length()) {
+                            val seg = segArr.optJSONObject(i) ?: continue
+                            add(
+                                SleepSessionItem(
+                                    bedtime = seg.optString("bedtime", ""),
+                                    wakeTime = seg.optString("wake_time", ""),
+                                    totalMinutes = seg.optInt("total_minutes", 0),
+                                    deepMinutes = seg.optNullableInt("deep_minutes"),
+                                    lightMinutes = seg.optNullableInt("light_minutes"),
+                                    remMinutes = seg.optNullableInt("rem_minutes"),
+                                    awakeMinutes = seg.optNullableInt("awake_minutes")
+                                )
+                            )
+                        }
+                    }
+                }
                 LifeSleep(
                     totalMinutes = it.optInt("total_minutes", 0),
                     deepMinutes = it.optNullableInt("deep_minutes"),
@@ -707,10 +762,11 @@ class ApiClient(private val prefs: SecurePrefs) {
                     remMinutes = it.optNullableInt("rem_minutes"),
                     awakeMinutes = it.optNullableInt("awake_minutes"),
                     bedtime = it.optString("bedtime", ""),
-                    wakeTime = it.optString("wake_time", "")
+                    wakeTime = it.optString("wake_time", ""),
+                    sessions = sessions
                 )
             }
-            LifeHealth(
+            return LifeHealth(
                 date = h.optString("date", ""),
                 steps = h.optNullableInt("steps"),
                 distanceKm = h.optNullableDouble("distance_km"),
@@ -723,6 +779,17 @@ class ApiClient(private val prefs: SecurePrefs) {
                 updatedAt = h.optString("updated_at", "")
             )
         }
+
+        val health = root.optJSONObject("health")?.let(::parseHealthObj)
+        val histArr = root.optJSONArray("health_history")
+        val healthHistory = buildList {
+            if (histArr != null) {
+                for (i in 0 until histArr.length()) {
+                    val item = histArr.optJSONObject(i) ?: continue
+                    add(parseHealthObj(item))
+                }
+            }
+        }
         return LifeOverview(
             date = root.optString("date", ""),
             currentLocation = curLoc,
@@ -730,7 +797,8 @@ class ApiClient(private val prefs: SecurePrefs) {
             savedPlaces = places,
             stays = stays,
             placeTotals = placeTotals,
-            health = health
+            health = health,
+            healthHistory = healthHistory
         )
     }
 

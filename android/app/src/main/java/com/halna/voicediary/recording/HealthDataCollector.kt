@@ -45,13 +45,29 @@ data class LocalWorkout(
     val startedAt: String = ""
 )
 
+data class LocalHeartRateSample(
+    val time: String,
+    val bpm: Int
+)
+
 data class LocalHeartRate(
     val latestBpm: Int? = null,
     val avgBpm: Int? = null,
     val minBpm: Int? = null,
     val maxBpm: Int? = null,
     val restingBpm: Int? = null,
-    val measuredAt: String = ""
+    val measuredAt: String = "",
+    val samples: List<LocalHeartRateSample> = emptyList()
+)
+
+data class LocalSleepSession(
+    val bedtime: String,
+    val wakeTime: String,
+    val totalMinutes: Int,
+    val deepMinutes: Int? = null,
+    val lightMinutes: Int? = null,
+    val remMinutes: Int? = null,
+    val awakeMinutes: Int? = null
 )
 
 data class LocalSleep(
@@ -61,7 +77,8 @@ data class LocalSleep(
     val remMinutes: Int? = null,
     val awakeMinutes: Int? = null,
     val bedtime: String = "",
-    val wakeTime: String = ""
+    val wakeTime: String = "",
+    val sessions: List<LocalSleepSession> = emptyList()
 )
 
 data class LocalHealthSnapshot(
@@ -153,6 +170,38 @@ object HealthDataCollector {
 
     internal fun validSamples(samples: Sequence<HeartRateRecord.Sample>, start: Instant, now: Instant) =
         samples.filter { it.time >= start && it.time <= now && it.beatsPerMinute in 30L..240L }.toList()
+
+    /**
+     * Peak-preserving chronological downsampling for intra-day heart-rate series:
+     * keeps up to [maxPoints] representative samples while preserving min/max peaks and latest point.
+     */
+    internal fun downsampleHeartRateSamples(
+        samples: List<HeartRateRecord.Sample>,
+        maxPoints: Int = 96
+    ): List<LocalHeartRateSample> {
+        if (samples.isEmpty()) return emptyList()
+        val sorted = samples.sortedBy { it.time }
+        if (sorted.size <= maxPoints) {
+            return sorted.map { LocalHeartRateSample(ISO_FMT.format(it.time), it.beatsPerMinute.toInt()) }
+        }
+        val bucketCount = (maxPoints / 2).coerceAtLeast(1)
+        val bucketSize = (sorted.size + bucketCount - 1) / bucketCount
+        val picked = LinkedHashSet<HeartRateRecord.Sample>()
+        picked.add(sorted.first())
+        var idx = 0
+        while (idx < sorted.size) {
+            val end = (idx + bucketSize).coerceAtMost(sorted.size)
+            val slice = sorted.subList(idx, end)
+            slice.minByOrNull { it.beatsPerMinute }?.let { picked.add(it) }
+            slice.maxByOrNull { it.beatsPerMinute }?.let { picked.add(it) }
+            idx = end
+        }
+        picked.add(sorted.last())
+        return picked
+            .sortedBy { it.time }
+            .takeLast(maxPoints)
+            .map { LocalHeartRateSample(ISO_FMT.format(it.time), it.beatsPerMinute.toInt()) }
+    }
 
     private suspend fun readGroup(label: String, block: suspend () -> Unit) {
         try {
@@ -254,6 +303,7 @@ object HealthDataCollector {
                 var maxBpm: Int? = null
                 var restingBpm: Int? = null
                 var measuredAt = ""
+                var hrSeries: List<LocalHeartRateSample> = emptyList()
 
                 if (HealthPermission.getReadPermission(HeartRateRecord::class) in granted) readGroup("心率") {
                     usedHealthConnect = true
@@ -269,6 +319,7 @@ object HealthDataCollector {
                         maxBpm = values.max()
                         avgBpm = values.average().roundToInt()
                         measuredAt = ISO_FMT.format(latest.time)
+                        hrSeries = downsampleHeartRateSamples(samples)
                     }
                 }
                 if (HealthPermission.getReadPermission(RestingHeartRateRecord::class) in granted) readGroup("静息心率") {
@@ -289,7 +340,8 @@ object HealthDataCollector {
                         minBpm = minBpm,
                         maxBpm = maxBpm,
                         restingBpm = restingBpm,
-                        measuredAt = measuredAt
+                        measuredAt = measuredAt,
+                        samples = hrSeries
                     )
                 }
 
@@ -299,6 +351,7 @@ object HealthDataCollector {
                     val sleepWindowStart = today.minusDays(1).atTime(18, 0).atZone(SHANGHAI).toInstant()
                     val nightSessions = client.readAll(SleepSessionRecord::class, TimeRangeFilter.between(sleepWindowStart, nowInstant))
                         .filter { it.endTime > startOfDay.minus(Duration.ofHours(2)) && it.endTime <= nowInstant }
+                        .sortedBy { it.startTime }
                     nightSessions.forEach(::noteRecordMeta)
                     if (nightSessions.isNotEmpty()) {
                         var totalMin = 0
@@ -309,23 +362,45 @@ object HealthDataCollector {
                         var hasStages = false
                         val earliestBed = nightSessions.minOf { it.startTime }
                         val latestWake = nightSessions.maxOf { it.endTime }
+                        val sessionList = mutableListOf<LocalSleepSession>()
 
                         for (sess in nightSessions) {
+                            var sTotal = 0
+                            var sDeep = 0
+                            var sLight = 0
+                            var sRem = 0
+                            var sAwake = 0
+                            var sHasStages = false
                             if (sess.stages.isNotEmpty()) {
                                 hasStages = true
+                                sHasStages = true
                                 for (st in sess.stages) {
                                     val m = Duration.between(st.startTime, st.endTime).toMinutes().toInt().coerceAtLeast(0)
                                     when (st.stage) {
-                                        SleepSessionRecord.STAGE_TYPE_DEEP -> { deepMin += m; totalMin += m }
-                                        SleepSessionRecord.STAGE_TYPE_LIGHT -> { lightMin += m; totalMin += m }
-                                        SleepSessionRecord.STAGE_TYPE_REM -> { remMin += m; totalMin += m }
-                                        SleepSessionRecord.STAGE_TYPE_SLEEPING -> { totalMin += m }
+                                        SleepSessionRecord.STAGE_TYPE_DEEP -> { deepMin += m; totalMin += m; sDeep += m; sTotal += m }
+                                        SleepSessionRecord.STAGE_TYPE_LIGHT -> { lightMin += m; totalMin += m; sLight += m; sTotal += m }
+                                        SleepSessionRecord.STAGE_TYPE_REM -> { remMin += m; totalMin += m; sRem += m; sTotal += m }
+                                        SleepSessionRecord.STAGE_TYPE_SLEEPING -> { totalMin += m; sTotal += m }
                                         SleepSessionRecord.STAGE_TYPE_AWAKE,
-                                        SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> { awakeMin += m }
+                                        SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> { awakeMin += m; sAwake += m }
                                     }
                                 }
                             } else {
-                                totalMin += Duration.between(sess.startTime, sess.endTime).toMinutes().toInt().coerceAtLeast(0)
+                                sTotal = Duration.between(sess.startTime, sess.endTime).toMinutes().toInt().coerceAtLeast(0)
+                                totalMin += sTotal
+                            }
+                            if (sTotal > 0) {
+                                sessionList.add(
+                                    LocalSleepSession(
+                                        bedtime = ISO_FMT.format(sess.startTime),
+                                        wakeTime = ISO_FMT.format(sess.endTime),
+                                        totalMinutes = sTotal,
+                                        deepMinutes = if (sHasStages && sDeep > 0) sDeep else null,
+                                        lightMinutes = if (sHasStages && sLight > 0) sLight else null,
+                                        remMinutes = if (sHasStages && sRem > 0) sRem else null,
+                                        awakeMinutes = if (sHasStages && sAwake > 0) sAwake else null
+                                    )
+                                )
                             }
                         }
                         if (totalMin > 0) {
@@ -336,7 +411,8 @@ object HealthDataCollector {
                                 remMinutes = if (hasStages && remMin > 0) remMin else null,
                                 awakeMinutes = if (hasStages && awakeMin > 0) awakeMin else null,
                                 bedtime = ISO_FMT.format(earliestBed),
-                                wakeTime = ISO_FMT.format(latestWake)
+                                wakeTime = ISO_FMT.format(latestWake),
+                                sessions = sessionList
                             )
                         }
                     }

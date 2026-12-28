@@ -623,6 +623,12 @@ def create_app(settings: Settings, captioner: Captioner | None = None) -> FastAP
         doc = await run_in_threadpool(store.life_overview, date, include_weather=True)
         return reply(request, doc)
 
+    @life_router.get("/health/history")
+    async def health_history(request: Request, days: int = 30, include_samples: bool = False):
+        bounded = max(1, min(90, int(days)))
+        items = await run_in_threadpool(store.list_health_history, bounded, include_samples=include_samples)
+        return reply(request, {"days": bounded, "items": items})
+
     @life_router.post("/telemetry")
     async def upload_life_telemetry(request: Request):
         payload = await read_encrypted_json(request)
