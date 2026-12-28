@@ -123,6 +123,9 @@ fun HomeScreen(
     onRefreshCoach: () -> Unit = {},
     footprintRefresh: FootprintRefresh,
     onRefreshFootprints: () -> Unit,
+    healthRefresh: FootprintRefresh = FootprintRefresh(),
+    onRefreshHealth: () -> Unit = {},
+    onOpenLifeStatus: () -> Unit = {},
     onSavePlace: (String, String) -> Unit = { _, _ -> },
     onDeletePlace: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -423,6 +426,7 @@ fun HomeScreen(
                     selected = activeTab == 2,
                     onClick = {
                         activeTab = 2
+                        onOpenLifeStatus()
                     },
                     icon = { Icon(Icons.Rounded.Explore, contentDescription = "状态") },
                     label = { Text("状态") }
@@ -457,6 +461,8 @@ fun HomeScreen(
                 onOpenHealthConnectSettings = onOpenHealthConnectSettings,
                 footprintRefresh = footprintRefresh,
                 onRefreshFootprints = onRefreshFootprints,
+                healthRefresh = healthRefresh,
+                onRefreshHealth = onRefreshHealth,
                 onSavePlace = onSavePlace,
                 onDeletePlace = onDeletePlace,
                 modifier = Modifier.padding(innerPadding)

@@ -109,6 +109,9 @@ class SecurePrefs(context: Context) {
     private var cachedRootKeepAlive: Boolean = prefs.getBoolean(KEY_ROOT_KEEP_ALIVE, false)
 
     @Volatile
+    private var cachedRootWakeHealthSource: Boolean = prefs.getBoolean(KEY_ROOT_WAKE_HEALTH, true)
+
+    @Volatile
     private var cachedExcludeFromRecents: Boolean = prefs.getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
 
     @Volatile
@@ -290,6 +293,13 @@ class SecurePrefs(context: Context) {
             prefs.edit().putBoolean(KEY_ROOT_KEEP_ALIVE, value).apply()
         }
 
+    var rootWakeHealthSource: Boolean
+        get() = cachedRootWakeHealthSource
+        set(value) {
+            cachedRootWakeHealthSource = value
+            prefs.edit().putBoolean(KEY_ROOT_WAKE_HEALTH, value).apply()
+        }
+
     var excludeFromRecents: Boolean
         get() = cachedExcludeFromRecents
         set(value) {
@@ -341,6 +351,7 @@ class SecurePrefs(context: Context) {
         private const val KEY_FOOTPRINTS = "automatic_footprints"
         private const val KEY_AGENT_REFRESH = "agent_refresh_enabled"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive_enabled"
+        private const val KEY_ROOT_WAKE_HEALTH = "root_wake_health_source"
         private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
         private const val KEY_STOP_ON_SWIPE = "stop_on_swipe_away"
         private const val KEY_CAPTURE_VOICE_INPUT = "capture_voice_input_text"

@@ -290,6 +290,15 @@ internal fun BackgroundSettings(prefs: SecurePrefs) {
                     Text("刷新状态")
                 }
             }
+            if (rootKeepAlive) {
+                PreferenceSwitch(
+                    "刷新时静默唤醒健康源",
+                    "打开声记、查看状态页或 Agent 调取数据时，通过 Root 静默解冻 OPPO 健康并触发后台同步任务（5 分钟冷却，不弹界面）。",
+                    prefs.rootWakeHealthSource
+                ) {
+                    prefs.rootWakeHealthSource = it
+                }
+            }
         }
     }
 }

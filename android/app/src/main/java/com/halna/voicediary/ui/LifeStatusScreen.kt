@@ -86,6 +86,8 @@ fun LifeStatusTabContent(
     onOpenHealthConnectSettings: () -> Unit,
     footprintRefresh: FootprintRefresh,
     onRefreshFootprints: () -> Unit,
+    healthRefresh: FootprintRefresh = FootprintRefresh(),
+    onRefreshHealth: () -> Unit = {},
     onSavePlace: (category: String, name: String) -> Unit,
     onDeletePlace: (placeId: String) -> Unit,
     modifier: Modifier = Modifier
@@ -144,6 +146,8 @@ fun LifeStatusTabContent(
                 healthConnectAvailable = healthConnectAvailable,
                 hasHealthConnectPermission = hasHealthConnectPermission,
                 hasActivityPermission = hasActivityPermission,
+                healthRefresh = healthRefresh,
+                onRefreshHealth = onRefreshHealth,
                 onRequestHealthConnect = onRequestHealthConnect,
                 onRequestActivity = onRequestActivity,
                 onOpenHealthConnectSettings = onOpenHealthConnectSettings
@@ -591,17 +595,41 @@ private fun HealthOverviewSection(
     healthConnectAvailable: Boolean,
     hasHealthConnectPermission: Boolean,
     hasActivityPermission: Boolean,
+    healthRefresh: FootprintRefresh,
+    onRefreshHealth: () -> Unit,
     onRequestHealthConnect: () -> Unit,
     onRequestActivity: () -> Unit,
     onOpenHealthConnectSettings: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "今日身体与健康",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 4.dp)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "今日身体与健康",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            FilledTonalButton(onClick = onRefreshHealth, enabled = !healthRefresh.busy) {
+                if (healthRefresh.busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (healthRefresh.busy) "同步中" else "刷新健康")
+            }
+        }
+        if (!healthRefresh.busy && healthRefresh.message.isNotEmpty()) {
+            Text(
+                text = healthRefresh.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
 
         // 1) Steps & Exercise Card
         Card(

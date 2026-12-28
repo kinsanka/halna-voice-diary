@@ -239,6 +239,43 @@ EOF
         assertTrue("Expected exactly 2 combo triggers: $out", out.contains("TRIG_COUNT=2"))
     }
 
+    @Test
+    fun silentHealthWakeCommand_isValidPosixShellAndSanitizesPackages() {
+        val cmd = RootWatchdogManager.buildSilentHealthWakeCommand(
+            listOf("com.heytap.health", "bad;rm -rf /", "com.example.sync_app")
+        )
+        assertTrue(cmd.contains("PKGS=\"com.heytap.health com.example.sync_app\""))
+        assertFalse(cmd.contains("rm -rf"))
+        assertTrue(cmd.contains("cmd jobscheduler run"))
+        assertTrue(cmd.contains("cgroup.freeze"))
+
+        val sh = File("/bin/sh")
+        if (sh.exists()) {
+            val tmp = File.createTempFile("shengji_hwake_test_", ".sh")
+            try {
+                tmp.writeText(cmd, Charsets.UTF_8)
+                val proc = ProcessBuilder("/bin/sh", "-n", tmp.absolutePath)
+                    .redirectErrorStream(true)
+                    .start()
+                val out = proc.inputStream.bufferedReader().readText()
+                assertEquals("sh -n failed on health wake script: $out", 0, proc.waitFor())
+            } finally {
+                tmp.delete()
+            }
+        }
+
+        val parsed = RootWatchdogManager.parseHealthWakeOutput(
+            "FOUND_PKGS=com.heytap.health\nTHAWED=1\nJOBS_RUN=2\nJOB_IDS=com.heytap.health:101 com.heytap.health:205\n",
+            listOf("com.heytap.health")
+        )
+        assertTrue(parsed.attempted)
+        assertTrue(parsed.woke)
+        assertEquals(listOf("com.heytap.health"), parsed.packages)
+        assertEquals(1, parsed.thawedCount)
+        assertEquals(2, parsed.jobsTriggered)
+        assertTrue(parsed.detail.contains("101"))
+    }
+
     private fun extractShellFunction(script: String, fnName: String): String {
         val start = script.indexOf("$fnName() {")
         assertTrue("Function $fnName not found", start >= 0)

@@ -74,7 +74,9 @@ data class LocalHealthSnapshot(
     val heartRate: LocalHeartRate? = null,
     val sleep: LocalSleep? = null,
     val fromHealthConnect: Boolean = false,
-    val source: String = "android"
+    val source: String = "android",
+    val originPackage: String = "",
+    val lastSyncedAt: String = ""
 )
 
 /**
@@ -87,6 +89,26 @@ object HealthDataCollector {
     private val SHANGHAI: ZoneId = ZoneId.of("Asia/Shanghai")
     private val ISO_FMT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(SHANGHAI)
     private const val STEP_PREFS = "vd_step_counter_v1"
+    private const val ORIGIN_PREFS = "vd_health_origin_v1"
+    const val DEFAULT_HEALTH_SOURCE_PACKAGE = "com.heytap.health"
+
+    fun lastKnownOriginPackage(context: Context): String {
+        val saved = context.applicationContext
+            .getSharedPreferences(ORIGIN_PREFS, Context.MODE_PRIVATE)
+            .getString("origin_pkg", "")
+            ?.trim()
+            .orEmpty()
+        return saved.ifBlank { DEFAULT_HEALTH_SOURCE_PACKAGE }
+    }
+
+    private fun saveOriginPackage(context: Context, pkg: String) {
+        if (pkg.isBlank()) return
+        context.applicationContext
+            .getSharedPreferences(ORIGIN_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString("origin_pkg", pkg)
+            .apply()
+    }
 
     val HEALTH_CONNECT_PERMISSIONS: Set<String> = setOf(
         HealthPermission.getReadPermission(StepsRecord::class),
@@ -167,6 +189,19 @@ object HealthDataCollector {
         var heartRate: LocalHeartRate? = null
         var sleep: LocalSleep? = null
         var usedHealthConnect = false
+        var latestOriginPkg = ""
+        var latestModified: Instant? = null
+
+        fun noteRecordMeta(record: Record) {
+            val pkg = runCatching { record.metadata.dataOrigin.packageName }.getOrDefault("").trim()
+            val mod = runCatching { record.metadata.lastModifiedTime }.getOrNull()
+            if (mod != null && (latestModified == null || mod.isAfter(latestModified))) {
+                latestModified = mod
+                if (pkg.isNotBlank()) latestOriginPkg = pkg
+            } else if (latestOriginPkg.isBlank() && pkg.isNotBlank()) {
+                latestOriginPkg = pkg
+            }
+        }
 
         if (isHealthConnectAvailable(context)) {
             readGroup("连接") {
@@ -222,7 +257,9 @@ object HealthDataCollector {
 
                 if (HealthPermission.getReadPermission(HeartRateRecord::class) in granted) readGroup("心率") {
                     usedHealthConnect = true
-                    val samples = validSamples(client.readAll(HeartRateRecord::class, dayRange)
+                    val hrRecords = client.readAll(HeartRateRecord::class, dayRange)
+                    hrRecords.forEach(::noteRecordMeta)
+                    val samples = validSamples(hrRecords
                         .asSequence().flatMap { it.samples.asSequence() }, startOfDay, nowInstant)
                     val latest = samples.maxByOrNull { it.time }
                     if (latest != null) {
@@ -237,7 +274,9 @@ object HealthDataCollector {
                 if (HealthPermission.getReadPermission(RestingHeartRateRecord::class) in granted) readGroup("静息心率") {
                     usedHealthConnect = true
                     val rStart = startOfDay.minus(Duration.ofHours(24))
-                    val lastRest = client.readAll(RestingHeartRateRecord::class, TimeRangeFilter.between(rStart, nowInstant))
+                    val restRecords = client.readAll(RestingHeartRateRecord::class, TimeRangeFilter.between(rStart, nowInstant))
+                    restRecords.forEach(::noteRecordMeta)
+                    val lastRest = restRecords
                         .filter { it.time <= nowInstant }.maxByOrNull { it.time }
                     if (lastRest != null) {
                         restingBpm = lastRest.beatsPerMinute.toInt()
@@ -260,6 +299,7 @@ object HealthDataCollector {
                     val sleepWindowStart = today.minusDays(1).atTime(18, 0).atZone(SHANGHAI).toInstant()
                     val nightSessions = client.readAll(SleepSessionRecord::class, TimeRangeFilter.between(sleepWindowStart, nowInstant))
                         .filter { it.endTime > startOfDay.minus(Duration.ofHours(2)) && it.endTime <= nowInstant }
+                    nightSessions.forEach(::noteRecordMeta)
                     if (nightSessions.isNotEmpty()) {
                         var totalMin = 0
                         var deepMin = 0
@@ -323,6 +363,10 @@ object HealthDataCollector {
             return@withContext null
         }
 
+        if (latestOriginPkg.isNotBlank()) {
+            saveOriginPackage(context, latestOriginPkg)
+        }
+
         LocalHealthSnapshot(
             date = todayIso,
             steps = finalSteps,
@@ -333,7 +377,9 @@ object HealthDataCollector {
             heartRate = heartRate,
             sleep = sleep,
             fromHealthConnect = usedHealthConnect && hcSteps != null,
-            source = sourceLabel
+            source = sourceLabel,
+            originPackage = latestOriginPkg,
+            lastSyncedAt = latestModified?.let { ISO_FMT.format(it) }.orEmpty()
         )
     }
 

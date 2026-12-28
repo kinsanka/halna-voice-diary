@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
                 val coachOverview by repo.coachOverview.collectAsStateWithLifecycle()
                 val lifeOverview by repo.lifeOverview.collectAsStateWithLifecycle()
                 val footprintRefresh by repo.footprintRefresh.collectAsStateWithLifecycle()
+                val healthRefresh by repo.healthRefresh.collectAsStateWithLifecycle()
                 val playbackState by player.state.collectAsStateWithLifecycle()
                 val uploadProgress by repo.uploadProgress.collectAsStateWithLifecycle()
                 val health by repo.health.collectAsStateWithLifecycle()
@@ -176,6 +177,9 @@ class MainActivity : ComponentActivity() {
                         if (LocationCollector.hasLocationPermission(this)) repo.refreshFootprints()
                         else requestLocationPermissions()
                     },
+                    healthRefresh = healthRefresh,
+                    onRefreshHealth = { repo.refreshHealthOnly() },
+                    onOpenLifeStatus = { repo.triggerTelemetrySync(wakeHealth = true) },
                     onSavePlace = { cat, name -> repo.saveCurrentPlace(cat, name) },
                     onDeletePlace = { id -> repo.deleteSavedPlace(id) },
                     onOpenSettings = { showSettings = true },
@@ -260,7 +264,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         player.setUiVisible(true)
         RecordingStateHolder.isUiForeground = true
-        repo.triggerTelemetrySync()
+        repo.triggerTelemetrySync(wakeHealth = true)
     }
 
     override fun onStop() {

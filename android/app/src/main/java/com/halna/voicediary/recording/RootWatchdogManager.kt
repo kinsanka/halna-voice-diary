@@ -38,6 +38,15 @@ data class RootActionResult(
     val status: RootWatchdogStatus = RootWatchdogStatus()
 )
 
+data class HealthSourceWakeResult(
+    val attempted: Boolean = false,
+    val woke: Boolean = false,
+    val packages: List<String> = emptyList(),
+    val thawedCount: Int = 0,
+    val jobsTriggered: Int = 0,
+    val detail: String = ""
+)
+
 /**
  * Root-level external watchdog manager (compatible with Magisk, KernelSU, and APatch).
  *
@@ -348,6 +357,178 @@ object RootWatchdogManager {
         val stdout: String,
         val stderr: String
     )
+
+    private val VALID_PKG_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+
+    @Volatile
+    private var lastHealthWakeElapsedMs: Long = 0L
+
+    /**
+     * Silently unfreezes the upstream health app (e.g. OPPO Health `com.heytap.health` and any
+     * detected Health Connect writer package), grants a brief Doze temp-whitelist, and kicks
+     * pending JobScheduler sync jobs via Root — without ever launching an Activity or waking UI.
+     */
+    fun wakeHealthSourceSilently(
+        context: Context,
+        originPackage: String = "",
+        cooldownMs: Long = 300_000L
+    ): HealthSourceWakeResult {
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val prev = lastHealthWakeElapsedMs
+        if (prev > 0L && nowElapsed - prev < cooldownMs) {
+            return HealthSourceWakeResult(
+                attempted = false,
+                woke = false,
+                detail = "cooldown"
+            )
+        }
+
+        val candidates = buildList {
+            val cleanedOrigin = originPackage.trim()
+            if (cleanedOrigin.isNotEmpty() && VALID_PKG_REGEX.matches(cleanedOrigin)) {
+                add(cleanedOrigin)
+            }
+            val saved = HealthDataCollector.lastKnownOriginPackage(context).trim()
+            if (saved.isNotEmpty() && VALID_PKG_REGEX.matches(saved) && saved !in this) {
+                add(saved)
+            }
+            if (HealthDataCollector.DEFAULT_HEALTH_SOURCE_PACKAGE !in this) {
+                add(HealthDataCollector.DEFAULT_HEALTH_SOURCE_PACKAGE)
+            }
+        }
+        if (candidates.isEmpty()) return HealthSourceWakeResult(attempted = false)
+
+        lastHealthWakeElapsedMs = nowElapsed
+        val cmd = buildSilentHealthWakeCommand(candidates)
+        val res = runSuCommand(cmd, timeoutSec = 7)
+        if (res.exitCode != 0) {
+            AppDebugLog.w("LIFE", "Root 静默唤醒健康源失败 (exit=${res.exitCode})", res.stderr)
+            return HealthSourceWakeResult(
+                attempted = true,
+                woke = false,
+                packages = candidates,
+                detail = "su_exit_${res.exitCode}"
+            )
+        }
+
+        val parsed = parseHealthWakeOutput(res.stdout, candidates)
+        AppDebugLog.i(
+            "LIFE",
+            "Root 静默唤醒健康源 (${parsed.packages.joinToString(",")})",
+            "thawed=${parsed.thawedCount}, jobs=${parsed.jobsTriggered}, ${parsed.detail}"
+        )
+        return parsed
+    }
+
+    internal fun buildSilentHealthWakeCommand(packages: List<String>): String {
+        val safePkgs = packages.filter { VALID_PKG_REGEX.matches(it) }
+        val pkgList = safePkgs.joinToString(" ")
+        return """
+            PKGS="$pkgList"
+            THAWED=0
+            JOBS_RUN=0
+            JOB_IDS=""
+            FOUND_PKGS=""
+            JOB_DUMP=$(dumpsys jobscheduler 2>/dev/null || true)
+
+            for pkg in ${'$'}PKGS; do
+                pm path "${'$'}pkg" >/dev/null 2>&1 || continue
+                if [ -z "${'$'}FOUND_PKGS" ]; then FOUND_PKGS="${'$'}pkg"; else FOUND_PKGS="${'$'}FOUND_PKGS,${'$'}pkg"; fi
+
+                # 1) Thaw cgroup v2 / v1 freezer if frozen by ColorOS Hans
+                for pid in $(pidof "${'$'}pkg" 2>/dev/null); do
+                    [ -r "/proc/${'$'}pid/cgroup" ] || continue
+                    cg_rel=$(sed -n 's/^0:://p' "/proc/${'$'}pid/cgroup" 2>/dev/null | head -n 1)
+                    if [ -n "${'$'}cg_rel" ]; then
+                        ff="/sys/fs/cgroup${'$'}cg_rel/cgroup.freeze"
+                        if [ -f "${'$'}ff" ] && [ "$(cat "${'$'}ff" 2>/dev/null)" = "1" ]; then
+                            echo 0 > "${'$'}ff" 2>/dev/null && THAWED=$((THAWED + 1)) || true
+                        fi
+                        parent_cg=$(dirname "${'$'}cg_rel" 2>/dev/null)
+                        if [ -n "${'$'}parent_cg" ] && [ "${'$'}parent_cg" != "/" ] && [ "${'$'}parent_cg" != "." ]; then
+                            pff="/sys/fs/cgroup${'$'}parent_cg/cgroup.freeze"
+                            if [ -f "${'$'}pff" ] && [ "$(cat "${'$'}pff" 2>/dev/null)" = "1" ]; then
+                                echo 0 > "${'$'}pff" 2>/dev/null && THAWED=$((THAWED + 1)) || true
+                            fi
+                        fi
+                    fi
+                done
+
+                # 2) Lift standby / Doze restriction briefly (30s) so background sync can write Health Connect
+                am set-standby-bucket "${'$'}pkg" active >/dev/null 2>&1 || true
+                cmd activity set-inactive "${'$'}pkg" false >/dev/null 2>&1 || true
+                dumpsys deviceidle tempwhitelist -d 30000 "${'$'}pkg" >/dev/null 2>&1 || true
+
+                # 3) Kick pending positive-ID JobScheduler jobs for this package (up to 4, prioritizing sync/work jobs)
+                pref_ids=""
+                other_ids=""
+                echo "${'$'}JOB_DUMP" | grep -F "JOB #" | grep -F "${'$'}pkg/" | while IFS= read -r line; do
+                    rest="${'$'}{line#*JOB #}"
+                    id_part="${'$'}{rest#*/}"
+                    jid="${'$'}{id_part%%:*}"
+                    case "${'$'}jid" in
+                        ""|*[!0-9]*) continue ;;
+                    esac
+                    case "${'$'}line" in
+                        *SystemJobService*|*sync*|*Sync*|*health*|*Health*|*connect*|*Connect*|*watch*|*Watch*|*ble*|*Ble*|*upload*|*Upload*)
+                            echo "P ${'$'}jid"
+                            ;;
+                        *)
+                            echo "O ${'$'}jid"
+                            ;;
+                    esac
+                done > /data/local/tmp/shengji_hwake_jobs.tmp 2>/dev/null || true
+
+                ran_for_pkg=0
+                for tag in P O; do
+                    [ "${'$'}ran_for_pkg" -ge 4 ] && break
+                    while read -r kind jid; do
+                        [ "${'$'}kind" = "${'$'}tag" ] || continue
+                        [ "${'$'}ran_for_pkg" -ge 4 ] && break
+                        case " ${'$'}JOB_IDS " in
+                            *" ${'$'}pkg:${'$'}jid "*) continue ;;
+                        esac
+                        if cmd jobscheduler run -f -u 0 "${'$'}pkg" "${'$'}jid" >/dev/null 2>&1 || cmd jobscheduler run -f "${'$'}pkg" "${'$'}jid" >/dev/null 2>&1; then
+                            JOBS_RUN=$((JOBS_RUN + 1))
+                            ran_for_pkg=$((ran_for_pkg + 1))
+                            JOB_IDS="${'$'}JOB_IDS ${'$'}pkg:${'$'}jid"
+                        fi
+                    done < /data/local/tmp/shengji_hwake_jobs.tmp
+                done
+                rm -f /data/local/tmp/shengji_hwake_jobs.tmp 2>/dev/null || true
+            done
+            echo "FOUND_PKGS=${'$'}FOUND_PKGS"
+            echo "THAWED=${'$'}THAWED"
+            echo "JOBS_RUN=${'$'}JOBS_RUN"
+            echo "JOB_IDS=${'$'}JOB_IDS"
+        """.trimIndent()
+    }
+
+    internal fun parseHealthWakeOutput(stdout: String, fallbackPackages: List<String>): HealthSourceWakeResult {
+        val map = mutableMapOf<String, String>()
+        stdout.lineSequence().forEach { line ->
+            val idx = line.indexOf('=')
+            if (idx > 0) {
+                map[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+            }
+        }
+        val found = map["FOUND_PKGS"].orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val thawed = map["THAWED"]?.toIntOrNull() ?: 0
+        val jobs = map["JOBS_RUN"]?.toIntOrNull() ?: 0
+        val jobIds = map["JOB_IDS"].orEmpty()
+        val woke = found.isNotEmpty() && (thawed > 0 || jobs > 0)
+        return HealthSourceWakeResult(
+            attempted = true,
+            woke = woke,
+            packages = found.ifEmpty { fallbackPackages },
+            thawedCount = thawed,
+            jobsTriggered = jobs,
+            detail = if (jobIds.isNotBlank()) "ids=$jobIds" else "no_pending_jobs"
+        )
+    }
 
     private fun runSuCommand(command: String, timeoutSec: Long): SuResult {
         var proc: Process? = null

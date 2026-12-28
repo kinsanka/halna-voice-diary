@@ -4,6 +4,7 @@ import android.content.Context
 import com.halna.voicediary.recording.LocationCollector
 import com.halna.voicediary.recording.PcmToM4aEncoder
 import com.halna.voicediary.recording.RecordingStateHolder
+import com.halna.voicediary.recording.RootWatchdogManager
 import com.halna.voicediary.security.SecurePrefs
 import com.halna.voicediary.security.VaultCrypto
 import kotlinx.coroutines.CoroutineScope
@@ -365,7 +366,7 @@ class RecordingRepository(context: Context) {
     }
 
     fun triggerSync(manual: Boolean = false) {
-        if (manual) triggerTelemetrySync(forceFreshGps = true)
+        if (manual) triggerTelemetrySync(forceFreshGps = true, wakeHealth = true)
         scope.launch {
             syncPendingAndRefresh(manual = manual)
         }
@@ -570,6 +571,9 @@ class RecordingRepository(context: Context) {
     private val _footprintRefresh = MutableStateFlow(FootprintRefresh())
     val footprintRefresh = _footprintRefresh.asStateFlow()
 
+    private val _healthRefresh = MutableStateFlow(FootprintRefresh())
+    val healthRefresh = _healthRefresh.asStateFlow()
+
     internal suspend fun saveAutomaticFootprint(location: android.location.Location) = withContext(Dispatchers.IO) {
         telemetryMutex.withLock {
             check(prefs.isServerConfigured() && LocationCollector.hasLocationPermission(appContext))
@@ -604,23 +608,90 @@ class RecordingRepository(context: Context) {
         }
     }
 
+    fun refreshHealthOnly() {
+        val current = _healthRefresh.value
+        if (current.busy || !_healthRefresh.compareAndSet(current, FootprintRefresh(busy = true))) return
+        scope.launch {
+            val message = try {
+                telemetryMutex.withLock {
+                    var wokeHint = ""
+                    if (prefs.rootKeepAliveEnabled && prefs.rootWakeHealthSource) {
+                        val wake = RootWatchdogManager.wakeHealthSourceSilently(
+                            context = appContext,
+                            cooldownMs = 60_000L
+                        )
+                        if (wake.woke) {
+                            wokeHint = "（已静默唤醒健康源）"
+                            kotlinx.coroutines.delay(3_500L)
+                        }
+                    }
+                    val health = com.halna.voicediary.recording.HealthDataCollector.collectToday(appContext)
+                        ?: return@withLock "未读取到今日健康数据，请检查 Health Connect 权限"
+                    AppDebugLog.i(
+                        "LIFE",
+                        "单独刷新健康：步数=${health.steps ?: "-"} · 心率=${health.heartRate?.latestBpm ?: "-"}@${health.heartRate?.measuredAt.orEmpty()} · 睡眠=${health.sleep?.totalMinutes ?: "-"}m · 源=${health.originPackage.ifBlank { health.source }} · 写于=${health.lastSyncedAt.ifBlank { "-" }}"
+                    )
+                    applyLocalHealthToOverview(health)
+                    if (prefs.isServerConfigured()) {
+                        val remote = api.uploadLifeTelemetry(location = null, health = health)
+                        _lifeOverview.value = remote
+                        "健康数据已同步$wokeHint"
+                    } else {
+                        "已刷新本地健康数据$wokeHint"
+                    }
+                }
+            } catch (e: Exception) {
+                AppDebugLog.e("LIFE", "单独刷新健康失败", e)
+                "刷新健康失败，请稍后重试"
+            }
+            _healthRefresh.value = FootprintRefresh(message = message)
+        }
+    }
+
+    private fun applyLocalHealthToOverview(health: com.halna.voicediary.recording.LocalHealthSnapshot) {
+        val cur = _lifeOverview.value
+        val localMergedHealth = LifeHealth(
+            date = health.date,
+            steps = health.steps,
+            distanceKm = health.distanceKm,
+            activeCaloriesKcal = health.activeCaloriesKcal,
+            activeMinutes = health.activeMinutes,
+            workouts = health.workouts.map { LifeWorkout(it.type, it.durationMinutes, it.caloriesKcal, it.startedAt) },
+            heartRate = health.heartRate?.let {
+                LifeHeartRate(it.latestBpm, it.avgBpm, it.minBpm, it.maxBpm, it.restingBpm, it.measuredAt)
+            },
+            sleep = health.sleep?.let {
+                LifeSleep(it.totalMinutes, it.deepMinutes, it.lightMinutes, it.remMinutes, it.awakeMinutes, it.bedtime, it.wakeTime)
+            },
+            source = health.source
+        )
+        _lifeOverview.value = cur.copy(health = localMergedHealth)
+    }
+
     private val demand = RefreshPolicy()
 
-    fun triggerTelemetrySync(forceFreshGps: Boolean = false, permissionGranted: Boolean = false) {
+    fun triggerTelemetrySync(
+        forceFreshGps: Boolean = false,
+        permissionGranted: Boolean = false,
+        wakeHealth: Boolean = false
+    ) {
         scope.launch {
-            refreshOnDemand(forceFreshGps, permissionGranted, agent = false)
+            refreshOnDemand(forceFreshGps, permissionGranted, agent = false, wakeHealth = wakeHealth)
         }
     }
 
     suspend fun refreshForAgent(): String = withContext(Dispatchers.IO) {
         AppDebugLog.i("LIFE", "收到 Agent 按需刷新请求")
         withTimeoutOrNull(24_000L) {
-            refreshOnDemand(forceFreshGps = false, permissionGranted = false, agent = true)
+            refreshOnDemand(forceFreshGps = false, permissionGranted = false, agent = true, wakeHealth = true)
         } ?: "unavailable"
     }
 
     private suspend fun refreshOnDemand(
-        forceFreshGps: Boolean, permissionGranted: Boolean, agent: Boolean
+        forceFreshGps: Boolean,
+        permissionGranted: Boolean,
+        agent: Boolean,
+        wakeHealth: Boolean = false
     ): String = telemetryMutex.withLock {
         // Wait for the active audio upload rather than dropping a user's refresh request.
         uploadMutex.withLock { }
@@ -629,22 +700,44 @@ class RecordingRepository(context: Context) {
         if (!demand.shouldCollect(android.os.SystemClock.elapsedRealtime(), forceFreshGps || permissionGranted)) {
             return@withLock "recent_request"
         }
+        // Silently wake upstream health app (e.g. OPPO Health) FIRST so it can sync to Health Connect
+        // while we collect usage stats & location in parallel time!
+        var healthWakeStartMs = 0L
+        if ((agent || forceFreshGps || wakeHealth) && prefs.rootKeepAliveEnabled && prefs.rootWakeHealthSource) {
+            val wake = RootWatchdogManager.wakeHealthSourceSilently(
+                context = appContext,
+                cooldownMs = 300_000L
+            )
+            if (wake.woke) {
+                healthWakeStartMs = android.os.SystemClock.elapsedRealtime()
+            }
+        }
         val usage = collectUsageToday()
         currentCoroutineContext().ensureActive()
         val usageSent = usage != null && uploadUsage(usage)
         currentCoroutineContext().ensureActive()
-        val life = syncLifeTelemetryInternal(forceFreshGps)
+        val life = syncLifeTelemetryInternal(forceFreshGps, healthWakeStartMs)
         val status = demand.complete(android.os.SystemClock.elapsedRealtime(), usageSent, life.first, life.second)
         if (!agent) refreshCoachOverview(usage)
         status
     }
 
-    private suspend fun syncLifeTelemetryInternal(forceFreshGps: Boolean): Pair<Boolean, Boolean> {
+    private suspend fun syncLifeTelemetryInternal(
+        forceFreshGps: Boolean,
+        healthWakeStartMs: Long = 0L
+    ): Pair<Boolean, Boolean> {
         val loc = runCatching {
             com.halna.voicediary.recording.LocationCollector.collectCurrentLocation(appContext, forceFresh = forceFreshGps)
         }.onFailure { e ->
             AppDebugLog.e("LIFE", "定位采集异常", e)
         }.getOrNull()
+        if (healthWakeStartMs > 0L) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - healthWakeStartMs
+            val waitMore = 3_500L - elapsed
+            if (waitMore > 0L) {
+                kotlinx.coroutines.delay(waitMore)
+            }
+        }
         val health = runCatching {
             com.halna.voicediary.recording.HealthDataCollector.collectToday(appContext)
         }.onFailure { e ->
@@ -652,9 +745,11 @@ class RecordingRepository(context: Context) {
         }.getOrNull()
         if (loc != null || health != null) {
             val usageMin = _coachOverview.value.usageToday?.totalMinutes
+            val originSuffix = health?.originPackage?.takeIf { it.isNotBlank() }?.let { " · 源=$it" }.orEmpty()
+            val syncSuffix = health?.lastSyncedAt?.takeIf { it.isNotBlank() }?.let { " · 写于=$it" }.orEmpty()
             AppDebugLog.i(
                 "LIFE",
-                "按需采集：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"}@${health?.heartRate?.measuredAt.orEmpty()} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m@${health?.sleep?.bedtime.orEmpty()}~${health?.sleep?.wakeTime.orEmpty()} · 时长=${usageMin ?: "-"}m"
+                "按需采集：定位=${if (loc != null) "${loc.district.ifBlank { loc.city }.ifBlank { "OK" }}(${loc.provider})" else "无"} · 步数=${health?.steps ?: "-"} · 心率=${health?.heartRate?.latestBpm ?: "-"}@${health?.heartRate?.measuredAt.orEmpty()} · 睡眠=${health?.sleep?.totalMinutes ?: "-"}m@${health?.sleep?.bedtime.orEmpty()}~${health?.sleep?.wakeTime.orEmpty()} · 时长=${usageMin ?: "-"}m$originSuffix$syncSuffix"
             )
         }
 
