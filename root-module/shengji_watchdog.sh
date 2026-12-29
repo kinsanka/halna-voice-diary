@@ -1,12 +1,13 @@
 #!/system/bin/sh
-# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v3
+# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v4
 # Compatible with Magisk / KernelSU / APatch and Android /system/bin/sh (mksh + toybox)
 
-SCRIPT_VERSION=3
+SCRIPT_VERSION=4
 SELF_SCRIPT="$0"
 PKG="com.halna.voicediary"
 REC_SVC="com.halna.voicediary/.recording.RecordingForegroundService"
 KEEP_SVC="com.halna.voicediary/.recording.KeepAliveService"
+FOOTPRINT_SVC="com.halna.voicediary/.recording.FootprintService"
 A11Y_FULL="com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
 A11Y_SHORT="com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
 
@@ -54,6 +55,7 @@ done
 
 ENABLED_FILE="$DATA_DIR/enabled"
 KEEP_ALIVE_FILE="$DATA_DIR/keep_alive_enabled"
+FOOTPRINTS_FILE="$DATA_DIR/footprints_enabled"
 GUARD_FILE="$DATA_DIR/recording_active"
 A11Y_BOUND_FILE="$DATA_DIR/a11y_bound"
 LAST_TOGGLE_FILE="$DATA_DIR/last_toggle_ts"
@@ -71,6 +73,7 @@ REC_SVC_MISS_STREAK=0
 LAST_A11Y_HEAL_TS=0
 LAST_REC_HEAL_TS=0
 LAST_REVIVE_TS=0
+LAST_FP_HEAL_TS=0
 LAST_KEYMON_START_TS=0
 LOOP_COUNT=0
 
@@ -159,6 +162,19 @@ stop_existing_watchdog() {
             fi
         fi
     fi
+    # Sweep any stale/duplicate daemon instances left by concurrent launches
+    for pdir in /proc/[0-9]*; do
+        pid="${pdir#/proc/}"
+        [ "$pid" = "$$" ] && continue
+        [ -r "$pdir/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null)
+        case "$cmd" in
+            *shengji_watchdog*--once*|*shengji_watchdog*--stop*) continue ;;
+            *shengji_watchdog*)
+                kill "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
     rm -f "$PID_FILE" 2>/dev/null || true
 }
 
@@ -383,6 +399,14 @@ want_keep_alive_revive() {
     return 0
 }
 
+want_footprints_revive() {
+    if [ -r "$FOOTPRINTS_FILE" ]; then
+        v=$(cat "$FOOTPRINTS_FILE" 2>/dev/null | tr -dc '01')
+        [ "$v" = "1" ] && return 0
+    fi
+    return 1
+}
+
 check_recording_guard() {
     if [ ! -f "$GUARD_FILE" ]; then
         echo "0"
@@ -450,6 +474,25 @@ revive_process_if_needed() {
             sleep 2
             new_pid=$(get_proc_pid "$PKG")
             protect_pid "$new_pid"
+        fi
+    fi
+
+    # 3) Automatic footprint service auto-revival (uid=0 bypasses Android 15+ background location FGS restriction!)
+    if want_footprints_revive; then
+        if [ "$force_heal" = "1" ] || [ $((now_ts - LAST_FP_HEAL_TS)) -ge 30 ]; then
+            fp_dump=$(dumpsys activity services "$FOOTPRINT_SVC" 2>/dev/null)
+            case "$fp_dump" in
+                *"app=ProcessRecord"*)
+                    ;;
+                *)
+                    am start-foreground-service -n "$FOOTPRINT_SVC" -a "footprints.start" >/dev/null 2>&1 || true
+                    LAST_FP_HEAL_TS="$now_ts"
+                    log_event "[FOOTPRINT] 检测到自动足迹中断，已通过 Root 自动恢复"
+                    sleep 1
+                    new_pid=$(get_proc_pid "$PKG")
+                    protect_pid "$new_pid"
+                    ;;
+            esac
         fi
     fi
 }

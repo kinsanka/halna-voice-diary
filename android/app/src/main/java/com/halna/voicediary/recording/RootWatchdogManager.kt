@@ -63,7 +63,7 @@ data class HealthSourceWakeResult(
  */
 object RootWatchdogManager {
 
-    const val SCRIPT_VERSION = 3
+    const val SCRIPT_VERSION = 4
     const val PACKAGE_NAME = "com.halna.voicediary"
     const val A11Y_FULL = "com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
     const val A11Y_SHORT = "com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
@@ -72,6 +72,7 @@ object RootWatchdogManager {
     private const val SCRIPT_FILE_NAME = "shengji_watchdog.sh"
     private const val ENABLED_FILE_NAME = "enabled"
     private const val KEEP_ALIVE_FILE_NAME = "keep_alive_enabled"
+    private const val FOOTPRINTS_FILE_NAME = "footprints_enabled"
     private const val RECORDING_GUARD_FILE_NAME = "recording_active"
     private const val A11Y_BOUND_FILE_NAME = "a11y_bound"
     private const val LAST_TOGGLE_FILE_NAME = "last_toggle_ts"
@@ -79,6 +80,8 @@ object RootWatchdogManager {
     private const val KEYMON_COUNT_FILE_NAME = "keymon_count"
     private const val STATUS_FILE_NAME = "status.txt"
     private const val LOG_FILE_NAME = "watchdog.log"
+
+    private val launchLock = Any()
 
     fun watchdogDir(context: Context): File =
         File(context.applicationContext.filesDir, WATCHDOG_DIR_NAME).apply { mkdirs() }
@@ -121,6 +124,13 @@ object RootWatchdogManager {
         val dir = ensureStateFiles(context)
         runCatching {
             File(dir, KEEP_ALIVE_FILE_NAME).writeText(if (keepAliveEnabled) "1\n" else "0\n", Charsets.UTF_8)
+        }
+    }
+
+    fun setFootprintsFlag(context: Context, footprintsEnabled: Boolean) {
+        val dir = ensureStateFiles(context)
+        runCatching {
+            File(dir, FOOTPRINTS_FILE_NAME).writeText(if (footprintsEnabled) "1\n" else "0\n", Charsets.UTF_8)
         }
     }
 
@@ -216,14 +226,14 @@ object RootWatchdogManager {
         return res.exitCode == 0 && res.stdout.contains("uid=0")
     }
 
-    fun enableAndStart(context: Context, forceReplace: Boolean = true): RootActionResult {
+    fun enableAndStart(context: Context, forceReplace: Boolean = true): RootActionResult = synchronized(launchLock) {
         val appCtx = context.applicationContext
         val scriptFile = writeScript(appCtx)
         setEnabledFlag(appCtx, true)
 
         if (!hasRootAccess()) {
             AppDebugLog.w("ROOT_WD", "未获取到 Root 权限（su 拒绝或未安装）")
-            return RootActionResult(
+            return@synchronized RootActionResult(
                 success = false,
                 message = "未获取到 Root 权限，请在 Magisk / KernelSU / APatch 中授予「声记」超级用户权限",
                 status = readStatus(appCtx)
@@ -232,7 +242,7 @@ object RootWatchdogManager {
 
         val current = readStatus(appCtx)
         if (!forceReplace && current.isFresh() && current.scriptVersion >= SCRIPT_VERSION) {
-            return RootActionResult(
+            return@synchronized RootActionResult(
                 success = true,
                 message = "Root 保活守护已在运行（${if (current.mode == "module") "模块模式" else "独立进程模式"}）",
                 status = current
@@ -257,7 +267,7 @@ object RootWatchdogManager {
         val launchRes = runSuCommand(launchCmd, timeoutSec = 8)
         if (launchRes.exitCode != 0) {
             AppDebugLog.w("ROOT_WD", "启动 Root 守护失败: exit=${launchRes.exitCode}", launchRes.stderr)
-            return RootActionResult(
+            return@synchronized RootActionResult(
                 success = false,
                 message = "启动 Root 守护失败（exit=${launchRes.exitCode}）",
                 status = readStatus(appCtx)
@@ -277,7 +287,7 @@ object RootWatchdogManager {
             "Root 强力保活守护 v$SCRIPT_VERSION 已启动",
             "mode=${status.mode}, wdPid=${status.watchdogPid}, cg=${status.wdCgroup}, mainPid=${status.mainPid}, a11yBound=${status.a11yBound}"
         )
-        return RootActionResult(
+        return@synchronized RootActionResult(
             success = true,
             message = if (status.isFresh()) {
                 "Root 强力保活已启动（OOM ${status.mainOom.ifBlank { "-900" }} · 无障碍${if (status.a11yBound) "已绑定" else "重连中"}）"
@@ -343,13 +353,15 @@ object RootWatchdogManager {
     fun ensureStartedIfEnabled(context: Context, enabled: Boolean) {
         if (!enabled) return
         val appCtx = context.applicationContext
-        ensureStateFiles(appCtx)
-        setEnabledFlag(appCtx, true)
-        val current = readStatus(appCtx)
-        if (current.isFresh() && current.scriptVersion >= SCRIPT_VERSION) {
-            return
+        synchronized(launchLock) {
+            ensureStateFiles(appCtx)
+            setEnabledFlag(appCtx, true)
+            val current = readStatus(appCtx)
+            if (current.isFresh() && current.scriptVersion >= SCRIPT_VERSION) {
+                return
+            }
+            enableAndStart(appCtx, forceReplace = true)
         }
-        enableAndStart(appCtx, forceReplace = true)
     }
 
     private data class SuResult(
@@ -427,6 +439,7 @@ object RootWatchdogManager {
             PKGS="$pkgList"
             THAWED=0
             JOBS_RUN=0
+            ALIVE_PKGS=""
             JOB_IDS=""
             FOUND_PKGS=""
             JOB_DUMP=$(dumpsys jobscheduler 2>/dev/null || true)
@@ -435,8 +448,12 @@ object RootWatchdogManager {
                 pm path "${'$'}pkg" >/dev/null 2>&1 || continue
                 if [ -z "${'$'}FOUND_PKGS" ]; then FOUND_PKGS="${'$'}pkg"; else FOUND_PKGS="${'$'}FOUND_PKGS,${'$'}pkg"; fi
 
-                # 1) Thaw cgroup v2 / v1 freezer if frozen by ColorOS Hans
-                for pid in $(pidof "${'$'}pkg" 2>/dev/null); do
+                # 1) Check live PIDs & thaw cgroup v2 freezer if frozen by ColorOS Hans
+                pids=$(pidof "${'$'}pkg" 2>/dev/null || true)
+                if [ -n "${'$'}pids" ]; then
+                    if [ -z "${'$'}ALIVE_PKGS" ]; then ALIVE_PKGS="${'$'}pkg"; else ALIVE_PKGS="${'$'}ALIVE_PKGS,${'$'}pkg"; fi
+                fi
+                for pid in ${'$'}pids; do
                     [ -r "/proc/${'$'}pid/cgroup" ] || continue
                     cg_rel=$(sed -n 's/^0:://p' "/proc/${'$'}pid/cgroup" 2>/dev/null | head -n 1)
                     if [ -n "${'$'}cg_rel" ]; then
@@ -454,7 +471,10 @@ object RootWatchdogManager {
                     fi
                 done
 
-                # 2) Lift standby / Doze restriction briefly (30s) so background sync can write Health Connect
+                # 2) Whitelist & lift standby / Doze restriction so background sync can write Health Connect
+                dumpsys deviceidle whitelist +"${'$'}pkg" >/dev/null 2>&1 || true
+                cmd appops set "${'$'}pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+                cmd appops set "${'$'}pkg" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
                 am set-standby-bucket "${'$'}pkg" active >/dev/null 2>&1 || true
                 cmd activity set-inactive "${'$'}pkg" false >/dev/null 2>&1 || true
                 dumpsys deviceidle tempwhitelist -d 30000 "${'$'}pkg" >/dev/null 2>&1 || true
@@ -498,6 +518,7 @@ object RootWatchdogManager {
                 rm -f /data/local/tmp/shengji_hwake_jobs.tmp 2>/dev/null || true
             done
             echo "FOUND_PKGS=${'$'}FOUND_PKGS"
+            echo "ALIVE_PKGS=${'$'}ALIVE_PKGS"
             echo "THAWED=${'$'}THAWED"
             echo "JOBS_RUN=${'$'}JOBS_RUN"
             echo "JOB_IDS=${'$'}JOB_IDS"
@@ -516,17 +537,20 @@ object RootWatchdogManager {
             .split(',')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val alive = map["ALIVE_PKGS"].orEmpty().trim()
         val thawed = map["THAWED"]?.toIntOrNull() ?: 0
         val jobs = map["JOBS_RUN"]?.toIntOrNull() ?: 0
         val jobIds = map["JOB_IDS"].orEmpty()
         val woke = found.isNotEmpty() && (thawed > 0 || jobs > 0)
+        val aliveTag = if (alive.isNotEmpty()) "alive=$alive" else "alive=none"
+        val jobTag = if (jobIds.isNotBlank()) "ids=$jobIds" else "no_pending_jobs"
         return HealthSourceWakeResult(
             attempted = true,
             woke = woke,
             packages = found.ifEmpty { fallbackPackages },
             thawedCount = thawed,
             jobsTriggered = jobs,
-            detail = if (jobIds.isNotBlank()) "ids=$jobIds" else "no_pending_jobs"
+            detail = "$aliveTag, $jobTag"
         )
     }
 
@@ -570,18 +594,19 @@ object RootWatchdogManager {
     private fun shellQuote(s: String): String = "'${s.replace("'", "'\"'\"'")}'"
 
     /**
-     * Embedded POSIX watchdog script v3 (Android /system/bin/sh + toybox compatible).
+     * Embedded POSIX watchdog script v4 (Android /system/bin/sh + toybox compatible).
      * Identical logic to `root-module/shengji_watchdog.sh` for Magisk / KernelSU / APatch.
      */
     val WATCHDOG_SCRIPT: String = """#!/system/bin/sh
-# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v3
+# ShengJi (com.halna.voicediary) Root Keep-Alive Watchdog v4
 # Compatible with Magisk / KernelSU / APatch and Android /system/bin/sh (mksh + toybox)
 
-SCRIPT_VERSION=3
+SCRIPT_VERSION=4
 SELF_SCRIPT="${'$'}0"
 PKG="com.halna.voicediary"
 REC_SVC="com.halna.voicediary/.recording.RecordingForegroundService"
 KEEP_SVC="com.halna.voicediary/.recording.KeepAliveService"
+FOOTPRINT_SVC="com.halna.voicediary/.recording.FootprintService"
 A11Y_FULL="com.halna.voicediary/com.halna.voicediary.recording.VolumeShortcutAccessibilityService"
 A11Y_SHORT="com.halna.voicediary/.recording.VolumeShortcutAccessibilityService"
 
@@ -629,6 +654,7 @@ done
 
 ENABLED_FILE="${'$'}DATA_DIR/enabled"
 KEEP_ALIVE_FILE="${'$'}DATA_DIR/keep_alive_enabled"
+FOOTPRINTS_FILE="${'$'}DATA_DIR/footprints_enabled"
 GUARD_FILE="${'$'}DATA_DIR/recording_active"
 A11Y_BOUND_FILE="${'$'}DATA_DIR/a11y_bound"
 LAST_TOGGLE_FILE="${'$'}DATA_DIR/last_toggle_ts"
@@ -646,6 +672,7 @@ REC_SVC_MISS_STREAK=0
 LAST_A11Y_HEAL_TS=0
 LAST_REC_HEAL_TS=0
 LAST_REVIVE_TS=0
+LAST_FP_HEAL_TS=0
 LAST_KEYMON_START_TS=0
 LOOP_COUNT=0
 
@@ -726,7 +753,7 @@ stop_existing_watchdog() {
     stop_existing_keymon
     if [ -r "${'$'}PID_FILE" ]; then
         old_pid=$(cat "${'$'}PID_FILE" 2>/dev/null | tr -dc '0-9')
-        if [ -n "${'$'}old_pid" ] && [ "${'$'}old_pid" != "${'$'}$" ] && is_watchdog_pid_alive "${'$'}old_pid"; then
+        if [ -n "${'$'}old_pid" ] && [ "${'$'}old_pid" != "${'$'}${'$'}" ] && is_watchdog_pid_alive "${'$'}old_pid"; then
             kill "${'$'}old_pid" 2>/dev/null || true
             sleep 1
             if is_watchdog_pid_alive "${'$'}old_pid"; then
@@ -734,6 +761,19 @@ stop_existing_watchdog() {
             fi
         fi
     fi
+    # Sweep any stale/duplicate daemon instances left by concurrent launches
+    for pdir in /proc/[0-9]*; do
+        pid="${'$'}{pdir#/proc/}"
+        [ "${'$'}pid" = "${'$'}${'$'}" ] && continue
+        [ -r "${'$'}pdir/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' < "${'$'}pdir/cmdline" 2>/dev/null)
+        case "${'$'}cmd" in
+            *shengji_watchdog*--once*|*shengji_watchdog*--stop*) continue ;;
+            *shengji_watchdog*)
+                kill "${'$'}pid" 2>/dev/null || true
+                ;;
+        esac
+    done
     rm -f "${'$'}PID_FILE" 2>/dev/null || true
 }
 
@@ -958,6 +998,14 @@ want_keep_alive_revive() {
     return 0
 }
 
+want_footprints_revive() {
+    if [ -r "${'$'}FOOTPRINTS_FILE" ]; then
+        v=$(cat "${'$'}FOOTPRINTS_FILE" 2>/dev/null | tr -dc '01')
+        [ "${'$'}v" = "1" ] && return 0
+    fi
+    return 1
+}
+
 check_recording_guard() {
     if [ ! -f "${'$'}GUARD_FILE" ]; then
         echo "0"
@@ -1025,6 +1073,25 @@ revive_process_if_needed() {
             sleep 2
             new_pid=$(get_proc_pid "${'$'}PKG")
             protect_pid "${'$'}new_pid"
+        fi
+    fi
+
+    # 3) Automatic footprint service auto-revival (uid=0 bypasses Android 15+ background location FGS restriction!)
+    if want_footprints_revive; then
+        if [ "${'$'}force_heal" = "1" ] || [ $((now_ts - LAST_FP_HEAL_TS)) -ge 30 ]; then
+            fp_dump=$(dumpsys activity services "${'$'}FOOTPRINT_SVC" 2>/dev/null)
+            case "${'$'}fp_dump" in
+                *"app=ProcessRecord"*)
+                    ;;
+                *)
+                    am start-foreground-service -n "${'$'}FOOTPRINT_SVC" -a "footprints.start" >/dev/null 2>&1 || true
+                    LAST_FP_HEAL_TS="${'$'}now_ts"
+                    log_event "[FOOTPRINT] 检测到自动足迹中断，已通过 Root 自动恢复"
+                    sleep 1
+                    new_pid=$(get_proc_pid "${'$'}PKG")
+                    protect_pid "${'$'}new_pid"
+                    ;;
+            esac
         fi
     fi
 }

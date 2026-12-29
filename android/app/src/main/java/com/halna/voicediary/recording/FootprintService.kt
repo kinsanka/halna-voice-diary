@@ -81,7 +81,10 @@ class FootprintService : Service(), LocationListenerCompat {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) prefs.setAutomaticFootprints(false)
+        if (intent?.action == STOP) {
+            prefs.setAutomaticFootprints(false)
+            RootWatchdogManager.setFootprintsFlag(this, false)
+        }
         if (!prefs.automaticFootprints.value) {
             stopTracking("")
         } else if (!prefs.isServerConfigured() || !LocationCollector.hasLocationPermission(this)) {
@@ -251,6 +254,7 @@ class FootprintService : Service(), LocationListenerCompat {
                 return
             }
             prefs.setAutomaticFootprints(enabled)
+            RootWatchdogManager.setFootprintsFlag(context, enabled)
             if (enabled) start(context) else {
                 context.stopService(Intent(context, FootprintService::class.java))
                 _state.value = FootprintTracking()

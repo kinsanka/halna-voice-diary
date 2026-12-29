@@ -20,12 +20,22 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
         val app = context.applicationContext as? VoiceDiaryApp ?: return
         if (app.hasRepository()) {
+            val prefs = app.repository.prefs
+            val appCtx = context.applicationContext
+            RootWatchdogManager.setKeepAliveFlag(appCtx, prefs.keepAliveEnabled)
+            RootWatchdogManager.setFootprintsFlag(appCtx, prefs.automaticFootprints.value)
+            if (prefs.keepAliveEnabled) {
+                KeepAliveService.start(appCtx)
+            }
+            if (prefs.automaticFootprints.value) {
+                FootprintService.restoreIfNeeded(appCtx)
+            }
             app.repository.triggerSync()
-            if (app.repository.prefs.rootKeepAliveEnabled) {
+            if (prefs.rootKeepAliveEnabled) {
                 val pending = goAsync()
                 Thread({
                     try {
-                        RootWatchdogManager.ensureStartedIfEnabled(context.applicationContext, true)
+                        RootWatchdogManager.ensureStartedIfEnabled(appCtx, true)
                     } finally {
                         runCatching { pending.finish() }
                     }

@@ -76,7 +76,9 @@ class RootWatchdogManagerTest {
         val script = RootWatchdogManager.WATCHDOG_SCRIPT
         assertTrue(script.startsWith("#!/system/bin/sh\n"))
         assertFalse("Unescaped Kotlin interpolation found", script.contains("${'$'}{'$'}"))
-        assertTrue(script.contains("SCRIPT_VERSION=3"))
+        assertTrue(script.contains("SCRIPT_VERSION=4"))
+        assertTrue(script.contains("want_footprints_revive"))
+        assertTrue(script.contains("FootprintService"))
         assertTrue(script.contains("escape_app_cgroup"))
         assertTrue(script.contains("/sys/fs/cgroup/cgroup.procs"))
         assertTrue(script.contains("revive_process_if_needed"))
@@ -265,7 +267,7 @@ EOF
         }
 
         val parsed = RootWatchdogManager.parseHealthWakeOutput(
-            "FOUND_PKGS=com.heytap.health\nTHAWED=1\nJOBS_RUN=2\nJOB_IDS=com.heytap.health:101 com.heytap.health:205\n",
+            "FOUND_PKGS=com.heytap.health\nALIVE_PKGS=com.heytap.health\nTHAWED=1\nJOBS_RUN=2\nJOB_IDS=com.heytap.health:101 com.heytap.health:205\n",
             listOf("com.heytap.health")
         )
         assertTrue(parsed.attempted)
@@ -273,6 +275,7 @@ EOF
         assertEquals(listOf("com.heytap.health"), parsed.packages)
         assertEquals(1, parsed.thawedCount)
         assertEquals(2, parsed.jobsTriggered)
+        assertTrue(parsed.detail.contains("alive=com.heytap.health"))
         assertTrue(parsed.detail.contains("101"))
     }
 

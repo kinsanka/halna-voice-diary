@@ -76,6 +76,7 @@ class KeepAliveService : Service() {
             return START_NOT_STICKY
         }
         observeAgentRequests()
+        FootprintService.restoreIfNeeded(this)
         return START_STICKY
     }
 
